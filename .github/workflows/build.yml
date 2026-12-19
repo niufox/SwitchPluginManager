@@ -22,6 +22,12 @@ jobs:
           ls -l ${DEVKITPRO}/libnx/include/switch.h || true
           test -f ${DEVKITPRO}/libnx/switch_rules || echo "WARN: switch_rules missing"
 
+      - name: Ensure switch-curl
+        run: |
+          if [ ! -f "$DEVKITPRO/portlibs/switch/lib/libcurl.a" ]; then
+            dkp-pacman -S --noconfirm --needed switch-curl switch-mbedtls
+          fi
+
       - name: Build
         run: |
           make -j"$(nproc)"

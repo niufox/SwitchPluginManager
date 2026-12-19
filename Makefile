@@ -32,8 +32,8 @@ CFLAGS   += $(DKP_INCLUDES)
 CXXFLAGS += $(DKP_INCLUDES)
 ASFLAGS  += $(DKP_INCLUDES)
 
-LIBS    := -lnx
-LIBDIRS := $(PORTLIBS) $(LIBNX)
+LIBS    := -lnx -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz
+LIBDIRS := $(PORTLIBS) $(LIBNX) $(DEVKITPRO)/portlibs/switch
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))
 
