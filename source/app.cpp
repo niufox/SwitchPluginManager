@@ -936,8 +936,10 @@ static void drawSidebar()
             snprintf(cb, sizeof(cb), "%d", n);
             int bw = pillWidth(cb);
             int bx = SIDE_W - 40 - bw;
-            roundRect(bx, y + 17, bw, 36, 18, C_PANEL);
-            drawT(bx + 12, y + 19, cb, act ? cols[i] : C_DIM);
+            if (92 + textW(L(ids[i])) + 10 <= bx) {
+                roundRect(bx, y + 17, bw, 36, 18, C_PANEL);
+                drawT(bx + 12, y + 19, cb, act ? cols[i] : C_DIM);
+            }
         }
     }
 
@@ -960,7 +962,7 @@ static void drawFooter()
     }
     if (g_detailKind == 2) {
         drawKeyHint(SCR_W - 24, y + 12, "B", L(S_BACK));
-        drawKeyHint(SCR_W - 24 - 220, y + 12, "A", L(S_INSTALLED));
+        drawKeyHint(SCR_W - 24 - 220, y + 12, "A", L(S_INSTALL));
         return;
     }
     if (g_detailKind == 3) {
@@ -1082,7 +1084,7 @@ static void drawInstalled()
 
         const char* lbl = (it.db >= 0) ? kDb[it.db].icon : kindText(it.kind);
         uint32_t col = (it.db >= 0) ? kDb[it.db].color : C_LINE;
-        drawBadge(x + 16, ry + 15, 56, lbl, col);
+        drawBadge(x + 16, ry + 13, 60, lbl, col);
 
         drawT(x + 88, ry + 8, it.name, C_TEXT, true);
 
@@ -1123,7 +1125,7 @@ static void drawRecommend()
         bool sel = (i == g_sel[1]);
         drawRowBg(x, ry, w, sel);
 
-        drawBadge(x + 16, ry + 15, 56, e.icon, e.color);
+        drawBadge(x + 16, ry + 13, 60, e.icon, e.color);
         drawT(x + 88, ry + 8, e.name, C_TEXT, true);
 
         std::string sub = std::string(L(S_LATEST)) + " " + e.latest + "  ·  " + e.date;
@@ -1173,53 +1175,53 @@ static void drawBootPage()
     std::string src = findHekatePayload();
 
     // 卡 1：重启到 hekate
-    int c1 = y, h1 = 196;
+    int c1 = y, h1 = 216;
     roundRect(x, c1, w, h1, 18, C_PANEL);
     roundRectOutline(x, c1, w, h1, 18, ready ? C_OK : C_WARN, 2);
 
-    drawT(x + 24, c1 + 14, L(S_RB_TITLE), C_TEXT, true);
+    drawT(x + 24, c1 + 12, L(S_RB_TITLE), C_TEXT, true);
 
-    const char* st = ready ? L(S_RB_OK) : L(S_RB_MISS);
+    const char* st = ready ? L(S_RB_OK) : L(S_RB_NONE);
     uint32_t stc = ready ? C_OK : C_WARN;
     int sw = pillWidth(st);
     int sx = x + w - sw - 20;
-    roundRect(sx, c1 + 12, sw, 36, 18, C_PANEL2);
-    roundRectOutline(sx, c1 + 12, sw, 36, 18, stc, 1);
-    drawT(sx + 12, c1 + 15, st, stc);
+    roundRect(sx, c1 + 10, sw, 36, 18, C_PANEL2);
+    roundRectOutline(sx, c1 + 10, sw, 36, 18, stc, 1);
+    drawT(sx + 12, c1 + 13, st, stc);
 
-    drawT(x + 24, c1 + 56, "atmosphere/reboot_payload.bin", C_ACCENT);
+    drawT(x + 24, c1 + 52, "atmosphere/reboot_payload.bin", C_ACCENT);
 
     if (ready) {
         long long sz = fileSize(dst);
         char b[160];
         snprintf(b, sizeof(b), "%s   %s", fmtKB((unsigned long long)(sz > 0 ? sz : 0)).c_str(), fmtDate(fileMTime(dst)).c_str());
-        drawT(x + 24, c1 + 92, b, C_DIM);
+        drawT(x + 24, c1 + 86, b, C_DIM);
     }
-    drawWrapped(x + 24, c1 + 126, w - 48, L(S_RB_HINT), C_DIM);
+    drawWrapped(x + 24, c1 + 122, w - 48, L(S_RB_HINT), C_DIM);
 
     // 卡 2：动作说明
-    int c2 = c1 + h1 + 12;
+    int c2 = c1 + h1 + 10;
     int h2 = 112;
     roundRect(x, c2, w, h2, 18, C_PANEL);
     roundRectOutline(x, c2, w, h2, 18, C_LINE, 1);
 
     int kw = textW("A") + 18;
-    roundRect(x + 24, c2 + 14, kw, 36, 10, C_PANEL2);
-    roundRectOutline(x + 24, c2 + 14, kw, 36, 10, C_LINE, 1);
-    drawT(x + 33, c2 + 18, "A", C_ACCENT, true);
-    drawT(x + 24 + kw + 14, c2 + 14, L(S_RB_ACTION), C_TEXT, true);
+    roundRect(x + 24, c2 + 12, kw, 36, 10, C_PANEL2);
+    roundRectOutline(x + 24, c2 + 12, kw, 36, 10, C_LINE, 1);
+    drawT(x + 33, c2 + 16, "A", C_ACCENT, true);
+    drawT(x + 24 + kw + 14, c2 + 12, L(S_RB_ACTION), C_TEXT, true);
 
     std::string srcShow = src.empty() ? std::string("-") : src.substr(5);
-    drawT(x + 24, c2 + 60, std::string(L(S_RB_SRC)) + "   " + srcShow, src.empty() ? C_BAD : C_DIM);
-    drawT(x + 24, c2 + 92, std::string("X  ") + L(S_RB_PREP), C_DIM);
+    drawT(x + 24, c2 + 58, std::string(L(S_RB_SRC)) + "   " + srcShow, src.empty() ? C_BAD : C_DIM);
+    drawT(x + 24, c2 + 90, std::string("X  ") + L(S_RB_PREP), C_DIM);
 
     // 卡 3：U 盘模式说明
-    int c3 = c2 + h2 + 12;
+    int c3 = c2 + h2 + 10;
     int h3 = y + h - c3;
-    if (h3 > 110) {
+    if (h3 > 90) {
         roundRect(x, c3, w, h3, 18, C_PANEL);
         roundRectOutline(x, c3, w, h3, 18, C_ACCENT2, 1);
-        drawT(x + 24, c3 + 14, L(S_RB_UMS), C_TEXT);
+        drawWrapped(x + 24, c3 + 16, w - 48, L(S_RB_UMS), C_TEXT);
     }
 }
 
@@ -1299,7 +1301,7 @@ static void drawDiag()
 
         uint32_t col = (d.level == 0) ? C_OK : (d.level == 1) ? C_WARN : C_BAD;
         const char* lbl = (d.level == 0) ? "OK" : (d.level == 1) ? "!" : "X";
-        drawBadge(x + 16, ry + 15, 56, lbl, col);
+        drawBadge(x + 16, ry + 13, 60, lbl, col);
 
         drawT(x + 88, ry + 8, L(d.title), C_TEXT, true);
         if (!d.detail.empty()) drawT(x + 88, ry + 46, d.detail, C_DIM);
@@ -1330,8 +1332,7 @@ static void drawAbout()
     fillRect(x + 28, cy, w - 56, 1, C_LINE);
     cy += 16;
 
-    drawT(x + 28, cy, L(S_HELP), C_ACCENT, true);
-    cy += 44;
+    cy = drawWrapped(x + 28, cy, w - 56, L(S_HELP), C_ACCENT) + 10;
     cy = drawWrapped(x + 28, cy, w - 56, L(S_RB_UMS), C_TEXT) + 12;
 
     fillRect(x + 28, cy, w - 56, 1, C_LINE);
@@ -1359,7 +1360,7 @@ static void drawItemDetail()
     if (g_detailIdx < 0 || g_detailIdx >= (int)g_inst.size()) { g_detailKind = 0; return; }
     const Item& it = g_inst[g_detailIdx];
 
-    int pw = 1040, ph = 580;
+    int pw = 1040, ph = 470;
     int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2 + 4;
     drawPanelBg(x, y, pw, ph, C_ACCENT);
 
@@ -1404,7 +1405,7 @@ static void drawRecDetail()
     const DbEntry& e = kDb[g_rec[g_detailIdx]];
     bool inst = installedByDb(g_rec[g_detailIdx]) != nullptr;
 
-    int pw = 1040, ph = 580;
+    int pw = 1040, ph = 560;
     int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2 + 4;
     drawPanelBg(x, y, pw, ph, e.color);
 
@@ -1509,8 +1510,8 @@ static void drawDiagDetail()
     const Diag& d = g_diag[g_detailIdx];
     uint32_t col = (d.level == 0) ? C_OK : (d.level == 1) ? C_WARN : C_BAD;
 
-    int pw = 1040, ph = 640;
-    int x = (SCR_W - pw) / 2, y = 40;
+    int pw = 1040, ph = d.isErrtable ? 640 : 480;
+    int x = (SCR_W - pw) / 2, y = (d.isErrtable ? 40 : (SCR_H - ph) / 2 + 4);
     drawPanelBg(x, y, pw, ph, col);
 
     drawT(x + 32, y + 24, L(d.title), C_TEXT, true);
@@ -1557,7 +1558,7 @@ static void renderFrame()
 
     drawFooter();
     drawToast();
-    if (g_detailKind) drawDetail();
+    if (g_detailKind) { drawDetail(); drawFooter(); }
 }
 
 // ------------------------------------------------------------------ 动作

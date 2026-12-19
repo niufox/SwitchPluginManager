@@ -32,7 +32,7 @@ const DbEntry kDb[] = {
       { "按游戏设置 CPU/GPU/内存频率，省电或拉高性能，配合 sys-clk-overlay 使用。",
         "Per-game CPU/GPU/RAM clocks. Pairs with sys-clk-overlay.",
         "Частоты CPU/GPU/RAM для каждой игры, вместе с sys-clk-overlay." },
-      KIND_SYS, 0, "CLK", RGB24(236, 72, 153), "sys-clk" },
+      KIND_SYS, 0, "CK", RGB24(236, 72, 153), "sys-clk" },
 
     { "010000000000bd00", "MissionControl", "ndeadly/MissionControl",
       "0.16.2", "2026-12-11", "https://github.com/ndeadly/MissionControl/releases",
@@ -60,7 +60,7 @@ const DbEntry kDb[] = {
       { "后台 FTP 服务，开机自动启动，电脑可直接传文件，不用拔卡。",
         "Background FTP server, auto-starts, transfer files without removing the SD.",
         "Фоновый FTP-сервер: передача файлов без извлечения карты." },
-      KIND_SYS, 0, "FTP", RGB24(245, 158, 11), "sys-ftpd" },
+      KIND_SYS, 0, "FT", RGB24(245, 158, 11), "sys-ftpd" },
 
     { "ftpd.nro", "ftpd", "mtheall/ftpd",
       "3.2.1", "2024-11-17", "https://github.com/mtheall/ftpd/releases",
@@ -74,28 +74,28 @@ const DbEntry kDb[] = {
       { "装 NSP/XCI、MTP 连电脑、清理重复文件，装机必备工具。",
         "Install NSP/XCI, MTP to PC, dedupe files. Essential installer tool.",
         "Установка NSP/XCI, MTP к ПК, очистка дублей." },
-      KIND_TOOL, 1, "DBI", RGB24(6, 182, 212), "dbi" },
+      KIND_TOOL, 1, "DB", RGB24(6, 182, 212), "dbi" },
 
     { "JKSV.nro", "JKSV", "J-D-K/JKSV",
       "12/19/2026", "2026-12-19", "https://github.com/J-D-K/JKSV/releases",
       { "存档备份与还原，支持批量导出到 SD 卡。",
         "Save backup and restore, batch export to SD.",
         "Резервные копии сохранений и восстановление." },
-      KIND_TOOL, 0, "JKS", RGB24(132, 204, 22), "jksv" },
+      KIND_TOOL, 0, "JK", RGB24(132, 204, 22), "jksv" },
 
     { "ovlSysmodules.ovl", "ovlSysmodules", "Impeeza/ovlSysmodules",
       "2.0", "2025-09-01", "https://github.com/Impeeza/ovlSysmodules/releases",
       { "在覆盖菜单里直接开关系统模块（sys-clk、MissionControl 等）。",
         "Toggle system modules from the overlay.",
         "Включение системных модулей из оверлея." },
-      KIND_OVL, 0, "OSM", RGB24(100, 116, 139), "sysmodules" },
+      KIND_OVL, 0, "OS", RGB24(100, 116, 139), "sysmodules" },
 
     { "6900000000000420", "fs-patch", "",
       "1.0.0", "2026-04-05", "",
       { "文件系统补丁，部分自制程序读卡需要；旧机型一般可关。",
         "Filesystem patches, needed by some homebrew on older units.",
         "Патчи файловой системы для части homebrew." },
-      KIND_SYS, 0, "FSP", RGB24(71, 85, 105), "fs-patch" },
+      KIND_SYS, 0, "FP", RGB24(71, 85, 105), "fs-patch" },
 };
 
 const int kDbCount = (int)(sizeof(kDb) / sizeof(kDb[0]));
@@ -104,10 +104,10 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
     /* S_APP */        { "插件管家", "Plugin Manager", "Менеджер плагинов" },
     /* S_SUB */        { "插件 · 覆盖菜单 · 引导 · 诊断", "Plugins · Overlays · Boot · Diag", "Плагины · Оверлеи · Загрузка · Диаг." },
 
-    /* S_T_INST */     { "已安装", "Installed", "Установлено" },
-    /* S_T_REC */      { "推荐", "Recommended", "Рекомендуется" },
+    /* S_T_INST */     { "已安装", "Installed", "Установл." },
+    /* S_T_REC */      { "推荐", "Recommend", "Рекоменд." },
     /* S_T_BOOT */     { "引导", "Boot", "Загрузка" },
-    /* S_T_DIAG */     { "诊断", "Diagnostics", "Диагностика" },
+    /* S_T_DIAG */     { "诊断", "Diag", "Диагн." },
     /* S_T_ABOUT */    { "关于", "About", "О программе" },
 
     /* S_KIND_SYS */   { "模块", "SYS", "SYS" },
@@ -129,6 +129,7 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
 
     /* S_INSTALLED */  { "已安装", "installed", "установлено" },
     /* S_NOTINST */    { "未安装", "not installed", "не установлено" },
+    /* S_INSTALL */    { "安装", "install", "установить" },
 
     /* S_EMPTY */      { "这一页是空的", "Nothing here yet", "Здесь пока пусто" },
     /* S_HINT_MAIN */  { "←→ 页签  ↑↓ 选择  A 详情/进入  X 检查更新  Y 语言  + 退出",
@@ -176,13 +177,14 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
                          "Сохраните отчёт и поищите Title ID на GitHub Issues или GBAtemp." },
 
     /* S_RB_TITLE */   { "重启到 hekate（U 盘模式入口）", "Reboot to hekate (USB drive entry)", "Перезагрузка в hekate (USB-диск)" },
-    /* S_RB_HINT */    { "把 hekate payload 写到 /atmosphere/reboot_payload.bin，并把 hekate_ipl.ini 的 bootwait 调到 15 秒。重启后停在 hekate 主菜单，不再自动回大气层。",
-                         "Copies hekate payload to /atmosphere/reboot_payload.bin and sets bootwait=15 in hekate_ipl.ini, so reboot lands in hekate's menu.",
-                         "Копирует payload в /atmosphere/reboot_payload.bin и ставит bootwait=15: перезагрузка попадёт в меню hekate." },
+    /* S_RB_HINT */    { "写入 /atmosphere/reboot_payload.bin，并把 bootwait 设为 15 秒。重启后停在 hekate 主菜单，可直接进 Tools → USB Mass Storage。",
+                         "Writes /atmosphere/reboot_payload.bin and sets bootwait=15. Reboot lands in hekate's menu, ready for Tools → USB Mass Storage.",
+                         "Пишет /atmosphere/reboot_payload.bin и ставит bootwait=15. Перезагрузка попадёт в меню hekate." },
     /* S_RB_OK */      { "payload 已就绪", "payload ready", "payload готов" },
     /* S_RB_MISS */    { "没找到 hekate payload：卡根目录放 hekate_*.bin 或 payload.bin",
                          "No hekate payload found: put hekate_*.bin or payload.bin at SD root",
                          "Не найден payload: положите hekate_*.bin в корень SD" },
+    /* S_RB_NONE */    { "缺少 payload", "payload missing", "нет payload" },
     /* S_RB_ACTION */  { "重启到 hekate", "Reboot to hekate", "Перезагрузить в hekate" },
     /* S_RB_SRC */     { "来源 payload", "payload source", "источник payload" },
     /* S_RB_PREP */    { "仅准备不重启（检查 payload）", "prepare only, no reboot", "только подготовить" },
@@ -275,6 +277,6 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
                          "4) Если 2016-1601 осталась: переустановить прошивку в Daybreak с данными" },
 };
 
-static_assert((int)S_COUNT == 88, "SZ enum count changed: update strings.cpp");
+static_assert((int)S_COUNT == 90, "SZ enum count changed: update strings.cpp");
 static_assert(sizeof(SZ) / sizeof(SZ[0]) == (size_t)S_COUNT, "SZ rows != S_COUNT");
 static_assert(sizeof(kDb) / sizeof(kDb[0]) == 13, "kDb count changed");
