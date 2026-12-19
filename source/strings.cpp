@@ -1,4 +1,5 @@
 #include "strings.h"
+#include <stddef.h>
 
 const char* const DB_DATE = "2026-12-20";
 
@@ -274,6 +275,6 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
                          "4) Если 2016-1601 осталась: переустановить прошивку в Daybreak с данными" },
 };
 
-static_assert(S_COUNT == 88, "SZ enum count changed: update strings.cpp");
+static_assert((int)S_COUNT == 88, "SZ enum count changed: update strings.cpp");
 static_assert(sizeof(SZ) / sizeof(SZ[0]) == (size_t)S_COUNT, "SZ rows != S_COUNT");
 static_assert(sizeof(kDb) / sizeof(kDb[0]) == 13, "kDb count changed");
