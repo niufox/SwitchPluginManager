@@ -19,6 +19,8 @@ jobs:
         run: |
           echo "DEVKITPRO=$DEVKITPRO"
           ${DEVKITPRO}/devkitA64/bin/aarch64-none-elf-gcc --version | head -1
+          ls -l ${DEVKITPRO}/libnx/include/switch.h || true
+          test -f ${DEVKITPRO}/libnx/switch_rules || echo "WARN: switch_rules missing"
 
       - name: Build
         run: |
