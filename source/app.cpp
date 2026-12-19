@@ -1,5 +1,5 @@
-// Plugin Manager 2.0 — Nintendo Switch homebrew (pure libnx)
-// 修复点：按键走 padUpdate/padGetButtonsDown 边沿触发、支持触屏、联网检查更新
+// Plugin Manager 3.0 — Nintendo Switch homebrew (pure libnx)
+// 已装插件管理 / 模块启停 / 推荐+简介+图标+在线安装 / hekate 引导 / 磁盘与崩溃诊断
 #include <switch.h>
 
 #include <cstdio>
@@ -12,48 +12,51 @@
 #include <algorithm>
 
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <dirent.h>
+#include <unistd.h>
 
 #include "font.h"
 #include "strings.h"
 #include "net.h"
+#include "unzip.h"
 
 #if __has_include(<switch/display/framebuffer.h>)
 #include <switch/display/framebuffer.h>
 #endif
 
-// ------------------------------------------------------------------ 基础
+// ------------------------------------------------------------------ 配色
 #define C_RGB(r, g, b) ((uint32_t)(r) | ((uint32_t)(g) << 8) | ((uint32_t)(b) << 16) | 0xFF000000u)
 
-static const uint32_t C_BG      = C_RGB(11, 15, 22);
-static const uint32_t C_PANEL   = C_RGB(19, 26, 36);
-static const uint32_t C_PANEL2  = C_RGB(24, 34, 49);
-static const uint32_t C_LINE    = C_RGB(34, 48, 63);
-static const uint32_t C_TEXT    = C_RGB(232, 238, 247);
-static const uint32_t C_DIM     = C_RGB(143, 163, 186);
-static const uint32_t C_ACCENT  = C_RGB(79, 195, 247);
-static const uint32_t C_ACCENT2 = C_RGB(124, 92, 255);
+static const uint32_t C_BG      = C_RGB(10, 14, 21);
+static const uint32_t C_PANEL   = C_RGB(18, 25, 36);
+static const uint32_t C_PANEL2  = C_RGB(25, 35, 51);
+static const uint32_t C_LINE    = C_RGB(36, 52, 70);
+static const uint32_t C_TEXT    = C_RGB(235, 240, 248);
+static const uint32_t C_DIM     = C_RGB(146, 167, 191);
+static const uint32_t C_ACCENT  = C_RGB(83, 198, 255);
+static const uint32_t C_ACCENT2 = C_RGB(138, 105, 255);
 static const uint32_t C_OK      = C_RGB(74, 222, 128);
 static const uint32_t C_WARN    = C_RGB(251, 191, 36);
 static const uint32_t C_BAD     = C_RGB(248, 113, 113);
 static const uint32_t C_BLACK   = C_RGB(0, 0, 0);
 
-static const int SCR_W  = 1280;
-static const int SCR_H  = 720;
-static const int HEAD_H = 78;
-static const int SIDE_W = 264;
-static const int FOOT_H = 54;
-static const int ROW_H  = 72;
+static const int SCR_W   = 1280;
+static const int SCR_H   = 720;
+static const int HEAD_H  = 96;
+static const int SIDE_W  = 300;
+static const int FOOT_H  = 60;
+static const int ROW_H   = 86;
 static const int ROW_GAP = 10;
 
-static uint8_t* g_buf = nullptr;
-static int      g_stride = 0;
-static int      g_lang = LNG_ZH;
+static uint8_t*    g_buf = nullptr;
+static int         g_stride = 0;
+static int         g_lang = LNG_ZH;
 static Framebuffer g_fb;
 
 static inline const char* L(int id) { return SZ[id][g_lang]; }
 
-// ------------------------------------------------------------------ 像素
+// ------------------------------------------------------------------ 绘图基础
 static void px(int x, int y, uint32_t c)
 {
     if (x < 0 || y < 0 || x >= SCR_W || y >= SCR_H || !g_buf) return;
@@ -137,6 +140,7 @@ static void roundRect(int x, int y, int w, int h, int r, uint32_t c)
 
 static void roundRectBlend(int x, int y, int w, int h, int r, uint32_t c, int a)
 {
+    if (w <= 0 || h <= 0) return;
     if (r * 2 > h) r = h / 2;
     for (int dy = 0; dy < h; dy++) {
         int inset = 0;
@@ -174,80 +178,56 @@ static void roundRectOutline(int x, int y, int w, int h, int r, uint32_t c, int 
     }
 }
 
-// ------------------------------------------------------------------ 文字
-static int drawText(int x, int y, const char* s, uint32_t color, int scale)
+// ------------------------------------------------------------------ 文字（带重载）
+static int drawT(int x, int y, const char* s, uint32_t color, bool bold)
 {
-    int penx = x;
-    int peny = y;
-    while (*s) {
-        uint32_t cp = 0;
-        int n = font_utf8_next(s, &cp);
-        if (!n) break;
-        s += n;
-        if (cp == '\n') { penx = x; peny += FONT_LINE_H * scale; continue; }
-        const GlyphInfo* g = font_find(cp);
-        if (!g) { penx += (FONT_LINE_H / 2) * scale; continue; }
-        int gx = penx + g->ox * scale;
-        int gy = peny + g->oy * scale;
-        int bpr = (g->w + 7) / 8;
-        for (int row = 0; row < g->h; row++) {
-            const uint8_t* src = g_glyph_bits + g->off + (size_t)row * bpr;
-            for (int col = 0; col < g->w; col++) {
-                if (src[col >> 3] & (0x80 >> (col & 7))) {
-                    if (scale == 1) px(gx + col, gy + row, color);
-                    else fillRect(gx + col * scale, gy + row * scale, scale, scale, color);
-                }
-            }
-        }
-        penx += g->adv * scale;
-    }
-    return penx;
+    if (!s) return x;
+    if (bold) return font_draw_bold(g_buf, g_stride, SCR_W, SCR_H, x, y, s, color);
+    return font_draw(g_buf, g_stride, SCR_W, SCR_H, x, y, s, color);
+}
+static int drawT(int x, int y, const char* s, uint32_t color)
+{
+    return drawT(x, y, s, color, false);
+}
+static int drawT(int x, int y, const std::string& s, uint32_t color, bool bold = false)
+{
+    return drawT(x, y, s.c_str(), color, bold);
 }
 
-static int textW(const char* s, int scale) { return font_width(s) * scale; }
+static int textW(const char* s) { return s ? font_width(s) : 0; }
+static int textW(const std::string& s) { return font_width(s.c_str()); }
 
-static int drawWrapped(int x, int y, int maxw, const char* s, uint32_t color, int scale)
+static int drawWrapped(int x, int y, int maxw, const char* s, uint32_t color)
 {
-    std::string line;
-    int penx = 0;
-    int cy = y;
-    const char* p = s;
-    while (*p) {
-        uint32_t cp = 0;
-        int n = font_utf8_next(p, &cp);
-        if (!n) break;
-        if (cp == '\n') {
-            p += n;
-            if (!line.empty()) { drawText(x, cy, line.c_str(), color, scale); cy += FONT_LINE_H * scale; line.clear(); penx = 0; }
-            continue;
-        }
-        const GlyphInfo* g = font_find(cp);
-        int gw = (g ? g->adv : FONT_LINE_H / 2) * scale;
-        if (penx + gw > maxw && !line.empty()) {
-            drawText(x, cy, line.c_str(), color, scale);
-            cy += FONT_LINE_H * scale;
-            line.clear();
-            penx = 0;
-            if (cp == ' ') { p += n; continue; }
-        }
-        for (int i = 0; i < n; i++) line += p[i];
-        penx += gw;
-        p += n;
-    }
-    if (!line.empty()) { drawText(x, cy, line.c_str(), color, scale); cy += FONT_LINE_H * scale; }
-    return cy;
+    if (!s) return y;
+    return font_draw_wrapped(g_buf, g_stride, SCR_W, SCR_H, x, y, maxw, s, color);
+}
+static int drawWrapped(int x, int y, int maxw, const std::string& s, uint32_t color)
+{
+    return drawWrapped(x, y, maxw, s.c_str(), color);
 }
 
 static void drawKeyHint(int rightX, int y, const char* key, const char* label)
 {
-    int kw = textW(key, 1) + 16;
-    int lw = textW(label, 1);
+    int kw = textW(key) + 18;
+    int lw = label ? textW(label) : 0;
     int x = rightX - lw - kw - 8;
-    roundRect(x, y - 2, kw, 24, 8, C_PANEL2);
-    roundRectOutline(x, y - 2, kw, 24, 8, C_LINE, 1);
-    drawText(x + 8, y + 2, key, C_ACCENT, 1);
-    drawText(x + kw + 8, y + 2, label, C_DIM, 1);
+    roundRect(x, y - 4, kw, 36, 10, C_PANEL2);
+    roundRectOutline(x, y - 4, kw, 36, 10, C_LINE, 1);
+    drawT(x + 9, y, key, C_ACCENT, true);
+    if (label && label[0]) drawT(x + kw + 10, y, label, C_DIM);
 }
+
+// 图标方块：圆角底 + 居中标签
+static void drawBadge(int x, int y, int size, const char* label, uint32_t color)
+{
+    roundRect(x, y, size, size, size / 4, color);
+    blendRect(x + 4, y + 3, size - 8, size / 3, C_RGB(255, 255, 255), 26);
+    int tw = textW(label);
+    drawT(x + (size - tw) / 2, y + (size - FONT_ASCENT) / 2, label, C_RGB(10, 14, 21), true);
+}
+
+static int pillWidth(const char* text) { return textW(text) + 24; }
 
 // ------------------------------------------------------------------ 文件
 static bool fileExists(const std::string& p)
@@ -261,6 +241,13 @@ static long fileMTime(const std::string& p)
     struct stat st;
     if (stat(p.c_str(), &st) != 0) return 0;
     return (long)st.st_mtime;
+}
+
+static long long fileSize(const std::string& p)
+{
+    struct stat st;
+    if (stat(p.c_str(), &st) != 0) return -1;
+    return (long long)st.st_size;
 }
 
 static std::string readFileSmall(const std::string& p, size_t maxsz)
@@ -278,6 +265,15 @@ static std::string readFileSmall(const std::string& p, size_t maxsz)
     return out;
 }
 
+static bool writeFileAll(const std::string& p, const std::string& data)
+{
+    FILE* f = fopen(p.c_str(), "wb");
+    if (!f) return false;
+    bool ok = data.empty() || fwrite(data.data(), 1, data.size(), f) == data.size();
+    fclose(f);
+    return ok;
+}
+
 static std::vector<std::string> listDir(const std::string& p)
 {
     std::vector<std::string> out;
@@ -291,6 +287,31 @@ static std::vector<std::string> listDir(const std::string& p)
     closedir(d);
     std::sort(out.begin(), out.end());
     return out;
+}
+
+static bool copyFile(const std::string& from, const std::string& to)
+{
+    FILE* fi = fopen(from.c_str(), "rb");
+    if (!fi) return false;
+    FILE* fo = fopen(to.c_str(), "wb");
+    if (!fo) { fclose(fi); return false; }
+    char buf[16384];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buf, 1, sizeof(buf), fi)) > 0) {
+        if (fwrite(buf, 1, n, fo) != n) { ok = false; break; }
+    }
+    fclose(fi);
+    fclose(fo);
+    return ok;
+}
+
+static void mkdirP(const std::string& p)
+{
+    for (size_t i = 0; i < p.size(); i++) {
+        if (p[i] == '/' && i > 2) mkdir(p.substr(0, i).c_str(), 0777);
+    }
+    mkdir(p.c_str(), 0777);
 }
 
 static std::string fmtDate(long t)
@@ -315,46 +336,74 @@ static std::string jsonVersion(const std::string& js)
     return js.substr(p + 1, q - p - 1);
 }
 
-// ------------------------------------------------------------------ 数据
+static std::string toLower(std::string s)
+{
+    for (size_t i = 0; i < s.size(); i++) if (s[i] >= 'A' && s[i] <= 'Z') s[i] = (char)(s[i] - 'A' + 'a');
+    return s;
+}
+
+static bool endsWith(const std::string& s, const std::string& suf)
+{
+    if (s.size() < suf.size()) return false;
+    return toLower(s.substr(s.size() - suf.size())) == suf;
+}
+
+static std::string fmtKB(unsigned long long b)
+{
+    char t[64];
+    if (b < 1024ULL * 1024ULL) snprintf(t, sizeof(t), "%.0f KB", (double)b / 1024.0);
+    else snprintf(t, sizeof(t), "%.1f MB", (double)b / 1048576.0);
+    return std::string(t);
+}
+
+// ------------------------------------------------------------------ 数据模型
 enum { VER_UNKNOWN = 0, VER_OK = 1, VER_UPDATE = 2 };
 
 struct Item {
-    std::string key;
-    std::string name;
-    std::string path;
-    std::string sub;
-    std::string verLocal;
-    int kind;
-    bool enabled;
-    long mtime;
-    int db;
-    int verdict;
+    std::string key, name, path, sub, verLocal;
+    int  kind = KIND_SYS;
+    bool enabled = true;
+    long mtime = 0;
+    int  db = -1;
+    int  verdict = VER_UNKNOWN;
     std::string vLatest, rDate, rUrl;
-    Item() : kind(KIND_SYS), enabled(true), mtime(0), db(-1), verdict(VER_UNKNOWN) {}
 };
 
-static std::vector<Item> g_inst;
-static std::vector<int> g_rec;
+struct Diag {
+    int level = 0;        // 0 正常 1 注意 2 异常
+    int title = 0;        // S_ id
+    int advice = -1;      // S_ id，-1 无
+    std::string detail;
+    bool isErrtable = false;
+};
+
+static std::vector<Item>        g_inst;
+static std::vector<int>         g_rec;
 static std::vector<std::string> g_crash;
+static std::vector<Diag>        g_diag;
+static bool                     g_diagDone = false;
 
 static int  g_tab = 0;
-static std::string g_launchNext;
 static int  g_sel[5] = { 0, 0, 0, 0, 0 };
 static int  g_scroll[5] = { 0, 0, 0, 0, 0 };
-static bool g_detail = false;
-static bool g_detailCrash = false;
+
+// 详情层：0 无 1 已装项 2 推荐项 3 崩溃报告 4 诊断项
+static int  g_detailKind = 0;
 static int  g_detailIdx = 0;
+
 static std::string g_toast;
-static int  g_toastT = 0;
+static int         g_toastT = 0;
 static std::string g_fw = "?";
+static std::string g_busySub;
 
 static const char* ROOT = "sdmc:";
 
-static void toast(const char* s)
+static void toast(const std::string& s)
 {
-    g_toast = s ? s : "";
-    g_toastT = 150;
+    g_toast = s;
+    g_toastT = 170;
 }
+static void toast(const char* s) { toast(std::string(s ? s : "")); }
 
 static int cmpVer(const std::string& a, const std::string& b)
 {
@@ -409,7 +458,7 @@ static void scanCard()
             it.path = nsp;
             it.kind = KIND_SYS;
             it.mtime = fileMTime(nsp);
-            it.enabled = fileExists(dir + "/flags/boot2.flag") && !fileExists(dir + "/flags/boot2.flag.off");
+            it.enabled = fileExists(dir + "/flags/boot2.flag");
             it.verLocal = jsonVersion(readFileSmall(dir + "/toolbox.json", 16384));
             it.db = dbFind(name);
             it.name = (it.db >= 0) ? kDb[it.db].name : name;
@@ -423,10 +472,7 @@ static void scanCard()
         std::vector<std::string> fl = listDir(odir);
         for (size_t i = 0; i < fl.size(); i++) {
             const std::string& f = fl[i];
-            if (f.size() < 5) continue;
-            std::string ext = f.substr(f.size() - 4);
-            if (ext != ".ovl" && ext != "ovls") continue;
-            if (f == "ovlmenu.ovl") continue;
+            if (!endsWith(f, ".ovl") && !endsWith(f, ".ovls")) continue;
             Item it;
             it.key = f;
             it.sub = f;
@@ -446,8 +492,7 @@ static void scanCard()
         std::vector<std::string> fl = listDir(sdir);
         for (size_t i = 0; i < fl.size(); i++) {
             const std::string& f = fl[i];
-            if (f.size() < 5) continue;
-            if (f.substr(f.size() - 4) != ".nro") continue;
+            if (!endsWith(f, ".nro")) continue;
             Item it;
             it.key = f;
             it.sub = std::string("switch/") + f;
@@ -476,49 +521,63 @@ static void scanCard()
         std::vector<std::string> fl = listDir(d);
         for (size_t k = 0; k < fl.size(); k++) {
             const std::string& f = fl[k];
-            if (f.size() > 4 && f.substr(f.size() - 4) == ".bin") g_crash.push_back(d + "/" + f);
+            if (endsWith(f, ".bin")) g_crash.push_back(d + "/" + f);
         }
     }
 }
 
-static bool installedWithKey(const std::string& key)
+static Item* installedByDb(int di)
 {
     for (size_t i = 0; i < g_inst.size(); i++)
-        if (g_inst[i].key == key) return true;
-    return false;
+        if (g_inst[i].db == di) return &g_inst[i];
+    return nullptr;
 }
 
-// ------------------------------------------------------------------ 进度 / 联网
-static void renderProgress(int done, int total, const std::string& cur)
+// ------------------------------------------------------------------ 忙碌 / 进度
+static void renderBusy(const char* title, const std::string& sub, double frac)
+{
+    fillRect(0, 0, SCR_W, SCR_H, C_BG);
+    int pw = 720, ph = 240;
+    int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2;
+    roundRectBlend(x - 6, y + 12, pw + 12, ph, 24, C_ACCENT2, 50);
+    roundRect(x, y, pw, ph, 22, C_PANEL);
+    roundRectOutline(x, y, pw, ph, 22, C_LINE, 1);
+    vGrad(x + 22, y + 1, pw - 44, 4, C_ACCENT, C_ACCENT2);
+
+    drawT(x + 32, y + 30, title, C_TEXT, true);
+    drawT(x + 32, y + 76, sub, C_ACCENT);
+
+    int bx = x + 32, by = y + 160, bw = pw - 64;
+    roundRect(bx, by, bw, 14, 7, C_PANEL2);
+    if (frac < 0) {
+        static int spin = 0;
+        spin = (spin + 37) % (bw - 90);
+        roundRect(bx + spin, by, 90, 14, 7, C_ACCENT);
+        return;
+    }
+    if (frac > 1) frac = 1;
+    int w = (int)(bw * frac);
+    if (w > 6) roundRect(bx, by, w, 14, 7, C_ACCENT);
+}
+
+static void showBusy(const char* title, const std::string& sub, double frac)
 {
     u32 stride = 0;
     void* base = framebufferBegin(&g_fb, &stride);
     g_buf = (uint8_t*)base;
     g_stride = (int)stride;
-
-    fillRect(0, 0, SCR_W, SCR_H, C_BG);
-    int pw = 660, ph = 230;
-    int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2;
-    roundRectBlend(x - 6, y + 10, pw + 12, ph, 22, C_ACCENT2, 45);
-    roundRect(x, y, pw, ph, 20, C_PANEL);
-    roundRectOutline(x, y, pw, ph, 20, C_LINE, 1);
-    vGrad(x + 1, y + 1, pw - 2, 4, C_ACCENT, C_ACCENT2);
-
-    drawText(x + 30, y + 28, L(S_CHECKING), C_TEXT, 2);
-
-    char b[64];
-    snprintf(b, sizeof(b), "%d / %d", done, total);
-    drawText(x + 30, y + 100, b, C_DIM, 1);
-    drawText(x + 30, y + 128, cur.c_str(), C_ACCENT, 1);
-
-    int bx = x + 30, by = y + 168, bw = pw - 60;
-    roundRect(bx, by, bw, 10, 5, C_PANEL2);
-    int w = (total > 0) ? (bw * done) / total : 0;
-    if (w > 2) roundRect(bx, by, w, 10, 5, C_ACCENT);
-
+    renderBusy(title, sub, frac);
     framebufferEnd(&g_fb);
 }
 
+static void dlProgress(size_t now, size_t total)
+{
+    std::string sub = g_busySub + "   " + fmtKB((unsigned long long)now);
+    double frac = total ? ((double)now / (double)total) : -1.0;
+    showBusy(L(S_DOWNLOADING), sub, frac);
+}
+
+// ------------------------------------------------------------------ 检查更新
 static void checkUpdates()
 {
     if (!netInit()) { toast(L(S_NETFAIL)); return; }
@@ -528,14 +587,13 @@ static void checkUpdates()
         int di = g_inst[i].db;
         if (di >= 0 && kDb[di].repo && kDb[di].repo[0]) targets.push_back((int)i);
     }
-
     int total = (int)targets.size();
     if (total == 0) { toast(L(S_NOENTRY)); return; }
 
     int okCnt = 0;
     for (int n = 0; n < total; n++) {
         int idx = targets[n];
-        renderProgress(n, total, g_inst[idx].name);
+        showBusy(L(S_CHECKING), g_inst[idx].name, (double)n / (double)total);
 
         ReleaseInfo ri;
         if (netFetchLatest(kDb[g_inst[idx].db].repo, &ri)) {
@@ -546,99 +604,392 @@ static void checkUpdates()
             okCnt++;
         }
     }
-    renderProgress(total, total, "");
+    showBusy(L(S_CHECKING), L(S_DONE), 1.0);
 
     char b[128];
     snprintf(b, sizeof(b), "%s %d/%d", L(S_DONE), okCnt, total);
     toast(b);
 }
 
+// ------------------------------------------------------------------ 在线下载安装
+static bool pickAsset(const DbEntry& e, const ReleaseInfo& ri, AssetInfo* out)
+{
+    std::string hint = e.asset_hint ? toLower(e.asset_hint) : "";
+    // 1) 名字含 hint 且是 zip
+    for (size_t i = 0; i < ri.assets.size(); i++) {
+        std::string n = toLower(ri.assets[i].name);
+        if (!hint.empty() && n.find(hint) != std::string::npos && endsWith(n, ".zip")) { *out = ri.assets[i]; return true; }
+    }
+    // 2) 任意 zip
+    for (size_t i = 0; i < ri.assets.size(); i++)
+        if (endsWith(ri.assets[i].name, ".zip")) { *out = ri.assets[i]; return true; }
+    // 3) 名字含 hint 的 ovl / nro
+    for (size_t i = 0; i < ri.assets.size(); i++) {
+        std::string n = toLower(ri.assets[i].name);
+        if (!hint.empty() && n.find(hint) != std::string::npos && (endsWith(n, ".ovl") || endsWith(n, ".nro"))) { *out = ri.assets[i]; return true; }
+    }
+    // 4) 任意 ovl / nro
+    for (size_t i = 0; i < ri.assets.size(); i++)
+        if (endsWith(ri.assets[i].name, ".ovl") || endsWith(ri.assets[i].name, ".nro")) { *out = ri.assets[i]; return true; }
+
+    return false;
+}
+
+static void installEntry(int di)
+{
+    if (di < 0 || di >= kDbCount) return;
+    const DbEntry& e = kDb[di];
+    if (!e.repo || !e.repo[0]) { toast(L(S_NOENTRY)); return; }
+    if (!netInit()) { toast(L(S_NETFAIL)); return; }
+
+    g_busySub = e.name;
+    showBusy(L(S_CHECKING), e.name, -1);
+
+    ReleaseInfo ri;
+    if (!netFetchLatest(e.repo, &ri)) { toast(L(S_NETFAIL)); return; }
+
+    AssetInfo a;
+    if (!pickAsset(e, ri, &a)) { toast(L(S_NOASSET)); return; }
+
+    std::string dlDir = std::string(ROOT) + "/switch/PluginManager/dl";
+    mkdirP(dlDir);
+    std::string tmp = dlDir + "/" + a.name;
+
+    g_busySub = std::string(e.name) + "   " + a.name;
+    showBusy(L(S_DOWNLOADING), g_busySub, 0.0);
+
+    std::string err;
+    if (!netDownload(a.url, tmp, dlProgress, &err)) {
+        toast(std::string(L(S_INSTALL_FAIL)) + "  " + err);
+        return;
+    }
+
+    g_busySub = e.name;
+    showBusy(L(S_INSTALLING), e.name, -1);
+
+    bool ok = false;
+    if (endsWith(a.name, ".zip")) {
+        UnzipResult ur;
+        ok = zipExtract(tmp, ROOT, &ur);
+    } else if (endsWith(a.name, ".ovl")) {
+        mkdirP(std::string(ROOT) + "/switch/.overlays");
+        bool keyOvl = e.key && strstr(e.key, ".ovl") != nullptr;
+        std::string dst = std::string(ROOT) + "/switch/.overlays/" + (keyOvl ? std::string(e.key) : a.name);
+        ok = copyFile(tmp, dst);
+    } else if (endsWith(a.name, ".nro")) {
+        mkdirP(std::string(ROOT) + "/switch");
+        bool keyNro = e.key && strstr(e.key, ".nro") != nullptr;
+        std::string dst = std::string(ROOT) + "/switch/" + (keyNro ? std::string(e.key) : a.name);
+        ok = copyFile(tmp, dst);
+    }
+    remove(tmp.c_str());
+
+    scanCard();
+    showBusy(L(S_INSTALLING), e.name, 1.0);
+    toast(ok ? L(S_INSTALL_OK) : L(S_INSTALL_FAIL));
+}
+
+// ------------------------------------------------------------------ 诊断
+static void scanNcaDir(const std::string& dir, int* cnt, long long* bytes, int* zero)
+{
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    struct dirent* e;
+    while ((e = readdir(d)) != nullptr) {
+        if (e->d_name[0] == '.') continue;
+        std::string p = dir + "/" + e->d_name;
+        struct stat st;
+        if (stat(p.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) { scanNcaDir(p, cnt, bytes, zero); continue; }
+        if (!endsWith(e->d_name, ".nca")) continue;
+        (*cnt)++;
+        *bytes += (long long)st.st_size;
+        if (st.st_size == 0) (*zero)++;
+    }
+    closedir(d);
+}
+
+static long newestMTimeIn(const std::string& dir)
+{
+    long best = 0;
+    std::vector<std::string> fl = listDir(dir);
+    for (size_t i = 0; i < fl.size(); i++) {
+        long t = fileMTime(dir + "/" + fl[i]);
+        if (t > best) best = t;
+    }
+    return best;
+}
+
+static void runDiag()
+{
+    g_diag.clear();
+    std::string R = ROOT;
+
+    long p3  = fileMTime(R + "/atmosphere/package3");
+    long fus = fileMTime(R + "/bootloader/payloads/fusee.bin");
+    long hbl = fileMTime(R + "/atmosphere/hbl.nsp");
+    long hbm = fileMTime(R + "/hbmenu.nro");
+
+    // 1 主包
+    {
+        Diag d; d.title = S_D_PKG; d.advice = -1;
+        if (p3 <= 0) { d.level = 2; d.detail = "atmosphere/package3 缺失"; }
+        else { d.level = 0; d.detail = "package3  " + fmtDate(p3) + "   固件 " + g_fw; }
+        g_diag.push_back(d);
+    }
+
+    // 2 fusee.bin
+    {
+        Diag d; d.title = S_D_FUSEE; d.advice = -1;
+        long diff = (fus > 0 && p3 > 0) ? labs(fus - p3) / 86400 : 0;
+        if (fus <= 0) { d.level = 1; d.detail = "bootloader/payloads/fusee.bin 缺失"; d.advice = S_A_FUSEE; }
+        else if (diff > 7) {
+            d.level = 1;
+            char b[160];
+            snprintf(b, sizeof(b), "fusee %s   主包 %s   差 %ld 天", fmtDate(fus).c_str(), fmtDate(p3).c_str(), diff);
+            d.detail = b; d.advice = S_A_FUSEE;
+        } else { d.level = 0; d.detail = "fusee " + fmtDate(fus); }
+        g_diag.push_back(d);
+    }
+
+    // 3 hbl.nsp / hbmenu.nro
+    {
+        Diag d; d.title = S_D_HBL; d.advice = -1;
+        if (hbl <= 0 || hbm <= 0) {
+            d.level = 2;
+            d.detail = "hbl.nsp " + fmtDate(hbl) + "   hbmenu.nro " + fmtDate(hbm);
+            d.advice = S_A_HBL;
+        } else {
+            long oldest = hbl < hbm ? hbl : hbm;
+            long days = p3 > 0 ? (p3 - oldest) / 86400 : 0;
+            if (days > 60) {
+                d.level = 2;
+                char b[192];
+                snprintf(b, sizeof(b), "hbl.nsp %s   hbmenu.nro %s   比主包旧 %ld 天", fmtDate(hbl).c_str(), fmtDate(hbm).c_str(), days);
+                d.detail = b; d.advice = S_A_HBL;
+            } else {
+                d.level = 0;
+                d.detail = "hbl.nsp " + fmtDate(hbl) + "   hbmenu.nro " + fmtDate(hbm) + "   与主包同代";
+            }
+        }
+        g_diag.push_back(d);
+    }
+
+    // 4 exefs_patches
+    {
+        Diag d; d.title = S_D_PATCH; d.advice = -1;
+        long np = newestMTimeIn(R + "/atmosphere/exefs_patches");
+        if (np <= 0) { d.level = 1; d.detail = "atmosphere/exefs_patches 目录缺失或为空"; d.advice = S_A_PATCH; }
+        else if (p3 > 0 && (p3 - np) / 86400 > 60) {
+            d.level = 1;
+            char b[128];
+            snprintf(b, sizeof(b), "补丁 %s   比主包旧 %ld 天", fmtDate(np).c_str(), (p3 - np) / 86400);
+            d.detail = b; d.advice = S_A_PATCH;
+        } else { d.level = 0; d.detail = "补丁日期 " + fmtDate(np); }
+        g_diag.push_back(d);
+    }
+
+    // 5 系统模块
+    {
+        Diag d; d.title = S_D_MODS; d.advice = -1;
+        int on = 0, off = 0;
+        for (size_t i = 0; i < g_inst.size(); i++) {
+            if (g_inst[i].kind != KIND_SYS) continue;
+            if (g_inst[i].enabled) on++; else off++;
+        }
+        d.level = 0;
+        char b[128];
+        snprintf(b, sizeof(b), "%d 个模块   启用 %d / 停用 %d", on + off, on, off);
+        d.detail = b;
+        g_diag.push_back(d);
+    }
+
+    // 6 NCA
+    {
+        Diag d; d.title = S_D_NCA; d.advice = -1;
+        std::string base = R + "/emuMMC/SD00/Nintendo/Contents/registered";
+        if (!fileExists(R + "/emuMMC/SD00")) base = R + "/Nintendo/Contents/registered";
+        int cnt = 0, zero = 0;
+        long long bytes = 0;
+        scanNcaDir(base, &cnt, &bytes, &zero);
+        if (cnt == 0) {
+            d.level = 1;
+            d.detail = "未找到 " + base.substr(5) + "（emuMMC 未挂载？）";
+        } else {
+            char b[192];
+            snprintf(b, sizeof(b), "%d 个 NCA   共 %.1f GB   0 字节 %d 个", cnt, (double)bytes / 1073741824.0, zero);
+            d.detail = b;
+            if (zero > 0) { d.level = 2; d.advice = S_A_NCA; }
+            else d.level = 0;
+        }
+        g_diag.push_back(d);
+    }
+
+    // 7 剩余空间
+    {
+        Diag d; d.title = S_D_FREE; d.advice = -1;
+        struct statvfs sv;
+        if (statvfs((R + "/").c_str(), &sv) == 0 && sv.f_blocks > 0) {
+            double totalGb = (double)sv.f_blocks * (double)sv.f_frsize / 1073741824.0;
+            double freeGb  = (double)sv.f_bavail * (double)sv.f_frsize / 1073741824.0;
+            char b[128];
+            snprintf(b, sizeof(b), "剩余 %.1f GB / 总 %.1f GB", freeGb, totalGb);
+            d.detail = b;
+            if (freeGb < 2.0) { d.level = 1; d.advice = S_A_FREE; } else d.level = 0;
+        } else { d.level = 1; d.detail = "statvfs 失败"; }
+        g_diag.push_back(d);
+    }
+
+    // 8 DNS
+    {
+        Diag d; d.title = S_D_DNS; d.advice = -1;
+        const char* paths[2] = { "/atmosphere/logs/dns_mitm_startup.log", "/atmosphere/dns_mitm_startup.log" };
+        int rules = -1;
+        for (int i = 0; i < 2 && rules < 0; i++) {
+            std::string s = readFileSmall(R + paths[i], 128 * 1024);
+            if (s.empty()) continue;
+            rules = 0;
+            size_t p = 0;
+            while ((p = s.find("127.0.0.1", p)) != std::string::npos) { rules++; p += 9; }
+        }
+        if (rules < 0) { d.level = 1; d.detail = "未找到 dns_mitm_startup.log"; }
+        else {
+            char b[96];
+            snprintf(b, sizeof(b), "%d 条规则指向 127.0.0.1", rules);
+            d.detail = b;
+            d.level = 0;
+        }
+        g_diag.push_back(d);
+    }
+
+    // 9 崩溃报告
+    {
+        Diag d; d.title = S_D_CRASH; d.advice = -1;
+        char b[64];
+        snprintf(b, sizeof(b), "%d 份报告", (int)g_crash.size());
+        d.detail = b;
+        d.level = g_crash.empty() ? 0 : 1;
+        g_diag.push_back(d);
+    }
+
+    // 10 错误码对照
+    {
+        Diag d; d.title = S_D_ERR; d.advice = S_A_ERRTABLE; d.isErrtable = true;
+        int lv = 0;
+        for (size_t i = 0; i < g_diag.size(); i++) if (g_diag[i].level > lv) lv = g_diag[i].level;
+        d.level = lv;
+        g_diag.push_back(d);
+    }
+
+    g_diagDone = true;
+}
+
 // ------------------------------------------------------------------ 绘制：框架
 static void drawHeader()
 {
-    vGrad(0, 0, SCR_W, HEAD_H, C_RGB(18, 26, 38), C_RGB(11, 15, 22));
-    vGrad(24, 17, 44, 44, C_ACCENT, C_ACCENT2);
-    roundRect(24, 17, 44, 44, 12, C_ACCENT);
-    roundRect(27, 20, 38, 38, 10, C_RGB(18, 24, 36));
-    drawText(35, 30, "PM", C_TEXT, 2);
+    vGrad(0, 0, SCR_W, HEAD_H, C_RGB(20, 30, 46), C_RGB(10, 14, 21));
 
-    drawText(84, 16, L(S_APP), C_TEXT, 2);
-    drawText(86, 52, L(S_SUB), C_DIM, 1);
+    vGrad(24, 20, 56, 56, C_ACCENT, C_ACCENT2);
+    roundRect(28, 24, 48, 48, 11, C_RGB(15, 21, 32));
+    drawT(36, 32, "PM", C_TEXT, true);
+
+    drawT(94, 14, L(S_APP), C_TEXT, true);
+    drawT(96, 54, L(S_SUB), C_DIM);
 
     char b[96];
     snprintf(b, sizeof(b), "%s %s", L(S_FW), g_fw.c_str());
-    int w1 = textW(b, 1) + 26;
-    int x = SCR_W - 28 - w1;
-    roundRect(x, 24, w1, 30, 15, C_PANEL);
-    roundRectOutline(x, 24, w1, 30, 15, C_LINE, 1);
-    drawText(x + 13, 30, b, C_DIM, 1);
+    int w1 = pillWidth(b);
+    int x = SCR_W - 24 - w1;
+    roundRect(x, 28, w1, 40, 20, C_PANEL);
+    roundRectOutline(x, 28, w1, 40, 20, C_LINE, 1);
+    drawT(x + 12, 31, b, C_DIM);
 
-    const char* langName = (g_lang == LNG_ZH) ? "中" : (g_lang == LNG_EN) ? "EN" : "RU";
-    int x2 = x - 12 - 56;
-    roundRect(x2, 24, 56, 30, 15, C_PANEL2);
-    roundRectOutline(x2, 24, 56, 30, 15, C_ACCENT, 1);
-    drawText(x2 + 18, 30, langName, C_ACCENT, 1);
+    const char* langName = (g_lang == LNG_ZH) ? "中文" : (g_lang == LNG_EN) ? "EN" : "RU";
+    int w2 = pillWidth(langName);
+    int x2 = x - 10 - w2;
+    roundRect(x2, 28, w2, 40, 20, C_PANEL2);
+    roundRectOutline(x2, 28, w2, 40, 20, C_ACCENT, 1);
+    drawT(x2 + 12, 31, langName, C_ACCENT);
 }
 
 static void drawSidebar()
 {
-    int y0 = HEAD_H + 16;
-    const int ids[5] = { S_T_INST, S_T_REC, S_T_TRANS, S_T_CRASH, S_T_ABOUT };
-    const char* icons[5] = { "1", "2", "<", "3", "i" };
+    const int ids[5] = { S_T_INST, S_T_REC, S_T_BOOT, S_T_DIAG, S_T_ABOUT };
+    const char* icons[5] = { "1", "2", "3", "4", "i" };
+    const uint32_t cols[5] = { C_RGB(83, 198, 255), C_RGB(138, 105, 255), C_RGB(52, 211, 153),
+                               C_RGB(251, 191, 36), C_RGB(148, 163, 184) };
+    int y0 = HEAD_H + 14;
 
     for (int i = 0; i < 5; i++) {
-        int y = y0 + i * 68;
+        int y = y0 + i * 84;
         bool act = (g_tab == i);
         if (act) {
-            roundRect(16, y, SIDE_W - 32, 58, 14, C_PANEL2);
-            roundRect(18, y + 10, 4, 38, 2, C_ACCENT);
+            roundRect(16, y, SIDE_W - 32, 70, 16, C_PANEL2);
+            roundRect(20, y + 14, 5, 42, 2, cols[i]);
         }
-        roundRect(36, y + 13, 32, 32, 9, act ? C_ACCENT : C_PANEL);
-        drawText(48, y + 21, icons[i], act ? C_RGB(10, 14, 20) : C_DIM, 1);
-        drawText(82, y + 20, L(ids[i]), act ? C_TEXT : C_DIM, 1);
+        drawBadge(38, y + 15, 40, icons[i], act ? cols[i] : C_LINE);
+        drawT(92, y + 17, L(ids[i]), act ? C_TEXT : C_DIM, act);
 
-        if (i != 4 && i != 2) {
-            int n = (i == 0) ? (int)g_inst.size() : (i == 1) ? (int)g_rec.size() : (int)g_crash.size();
+        if (i == 0 || i == 1 || i == 3) {
+            int n = (i == 0) ? (int)g_inst.size() : (i == 1) ? (int)g_rec.size() : (int)g_diag.size();
             char cb[16];
             snprintf(cb, sizeof(cb), "%d", n);
-            int bw = textW(cb, 1) + 18;
+            int bw = pillWidth(cb);
             int bx = SIDE_W - 40 - bw;
-            roundRect(bx, y + 16, bw, 26, 13, C_PANEL);
-            drawText(bx + 9, y + 20, cb, act ? C_ACCENT : C_DIM, 1);
+            roundRect(bx, y + 17, bw, 36, 18, C_PANEL);
+            drawT(bx + 12, y + 19, cb, act ? cols[i] : C_DIM);
         }
     }
 
-    int by = SCR_H - FOOT_H - 84;
-    drawText(28, by, L(S_DBDATE), C_DIM, 1);
-    drawText(28, by + 22, DB_DATE, C_TEXT, 1);
-    drawText(28, by + 50, L(S_TOUCH), C_DIM, 1);
+    int by = SCR_H - FOOT_H - 96;
+    drawT(28, by, L(S_DBDATE), C_DIM);
+    drawT(28, by + 32, DB_DATE, C_TEXT);
 }
 
 static void drawFooter()
 {
     int y = SCR_H - FOOT_H;
-    vGrad(0, y, SCR_W, FOOT_H, C_RGB(14, 19, 28), C_RGB(9, 12, 18));
+    vGrad(0, y, SCR_W, FOOT_H, C_RGB(15, 21, 31), C_RGB(8, 11, 17));
     fillRect(0, y, SCR_W, 1, C_LINE);
 
-    if (g_detail) {
-        drawText(28, y + 18, L(S_HINT_DETAIL), C_DIM, 1);
-        drawKeyHint(SCR_W - 24, y + 16, "B", L(S_BACK));
+    if (g_detailKind == 1) {
+        drawKeyHint(SCR_W - 24, y + 12, "B", L(S_BACK));
+        const Item& it = g_inst[g_detailIdx];
+        if (it.kind == KIND_SYS) drawKeyHint(SCR_W - 24 - 220, y + 12, "X", L(S_ON_OFF));
         return;
     }
-    drawText(28, y + 18, L(S_HINT_MAIN), C_DIM, 1);
-    drawKeyHint(SCR_W - 24, y + 16, "+", (g_lang == LNG_ZH) ? "退出" : (g_lang == LNG_EN) ? "exit" : "выход");
+    if (g_detailKind == 2) {
+        drawKeyHint(SCR_W - 24, y + 12, "B", L(S_BACK));
+        drawKeyHint(SCR_W - 24 - 220, y + 12, "A", L(S_INSTALLED));
+        return;
+    }
+    if (g_detailKind == 3) {
+        char ex[64];
+        snprintf(ex, sizeof(ex), "%s", (g_lang == LNG_ZH) ? "导出报告" : (g_lang == LNG_EN) ? "export" : "экспорт");
+        drawKeyHint(SCR_W - 24, y + 12, "B", L(S_BACK));
+        drawKeyHint(SCR_W - 24 - 220, y + 12, "X", ex);
+        return;
+    }
+    if (g_detailKind == 4) {
+        drawKeyHint(SCR_W - 24, y + 12, "B", L(S_BACK));
+        return;
+    }
+
+    drawT(28, y + 12, L(S_HINT_MAIN), C_DIM);
+    drawKeyHint(SCR_W - 24, y + 12, "+", (g_lang == LNG_ZH) ? "退出" : (g_lang == LNG_EN) ? "exit" : "выход");
 }
 
 static void drawToast()
 {
     if (g_toastT <= 0 || g_toast.empty()) return;
-    int a = (g_toastT > 30) ? 235 : (g_toastT * 235) / 30;
-    int w = textW(g_toast.c_str(), 1) + 48;
-    int x = SCR_W - w - 28, y = HEAD_H + 10;
-    roundRectBlend(x - 4, y + 6, w + 8, 46, 14, C_BLACK, a / 3);
-    roundRect(x, y, w, 46, 14, C_PANEL2);
-    roundRectOutline(x, y, w, 46, 14, C_ACCENT, 1);
-    drawText(x + 22, y + 14, g_toast.c_str(), C_TEXT, 1);
+    int a = (g_toastT > 30) ? 240 : (g_toastT * 240) / 30;
+    int w = textW(g_toast) + 48;
+    if (w > 900) w = 900;
+    int x = (SCR_W - w) / 2, y = SCR_H - FOOT_H - 72;
+    roundRectBlend(x - 4, y + 6, w + 8, 54, 18, C_BLACK, a / 3);
+    roundRect(x, y, w, 54, 18, C_PANEL2);
+    roundRectOutline(x, y, w, 54, 18, C_ACCENT, 1);
+    drawT(x + 22, y + 10, g_toast, C_TEXT);
     g_toastT--;
 }
 
@@ -656,7 +1007,7 @@ static const char* verdictText(int v)
     return L(S_UNKNOWN);
 }
 
-static const char* kindBadge(int kind)
+static const char* kindText(int kind)
 {
     if (kind == KIND_SYS) return L(S_KIND_SYS);
     if (kind == KIND_OVL) return L(S_KIND_OVL);
@@ -665,9 +1016,9 @@ static const char* kindBadge(int kind)
 
 static void listArea(int& x, int& y, int& w, int& h)
 {
-    x = SIDE_W + 24;
-    y = HEAD_H + 18;
-    w = SCR_W - SIDE_W - 48;
+    x = SIDE_W + 22;
+    y = HEAD_H + 14;
+    w = SCR_W - SIDE_W - 44;
     h = SCR_H - FOOT_H - y - 14;
 }
 
@@ -677,72 +1028,81 @@ static int visibleRows(int h)
     return v < 1 ? 1 : v;
 }
 
+static void clampScroll(int tab, int total, int vis)
+{
+    int& s = g_sel[tab];
+    int& sc = g_scroll[tab];
+    if (s >= total) s = total - 1;
+    if (s < 0) s = 0;
+    if (s < sc) sc = s;
+    if (s >= sc + vis) sc = s - vis + 1;
+    if (sc < 0) sc = 0;
+}
+
 static void drawScrollbar(int x, int y, int h, int total, int vis, int first)
 {
     if (total <= vis || total <= 0) return;
-    roundRect(x, y, 4, h, 2, C_PANEL2);
+    roundRect(x, y, 5, h, 2, C_PANEL2);
     int bh = h * vis / total;
-    if (bh < 24) bh = 24;
+    if (bh < 28) bh = 28;
     int by = y + (h - bh) * first / (total - vis);
-    roundRect(x, by, 4, bh, 2, C_ACCENT);
+    roundRect(x, by, 5, bh, 2, C_ACCENT);
 }
 
 static void drawRowBg(int x, int y, int w, bool sel)
 {
     if (sel) {
-        roundRect(x, y, w, ROW_H, 14, C_PANEL2);
-        roundRectOutline(x, y, w, ROW_H, 14, C_ACCENT, 2);
-        roundRect(x + 2, y + 14, 4, ROW_H - 28, 2, C_ACCENT);
+        roundRect(x, y, w, ROW_H, 16, C_PANEL2);
+        roundRectOutline(x, y, w, ROW_H, 16, C_ACCENT, 2);
+        roundRect(x + 4, y + 16, 5, ROW_H - 32, 2, C_ACCENT);
     } else {
-        roundRect(x, y, w, ROW_H, 14, C_PANEL);
+        roundRect(x, y, w, ROW_H, 16, C_PANEL);
     }
 }
 
-// ------------------------------------------------------------------ 页：已装
+// ------------------------------------------------------------------ 页：已安装
 static void drawInstalled()
 {
     int x, y, w, h;
     listArea(x, y, w, h);
     if (g_inst.empty()) {
-        drawText(x, y + 40, L(S_EMPTY), C_DIM, 2);
+        drawT(x + 20, y + 40, L(S_EMPTY), C_DIM);
         return;
     }
     int vis = visibleRows(h);
     int total = (int)g_inst.size();
-    if (g_sel[0] >= total) g_sel[0] = total - 1;
-    if (g_sel[0] < 0) g_sel[0] = 0;
-    if (g_sel[0] < g_scroll[0]) g_scroll[0] = g_sel[0];
-    if (g_sel[0] >= g_scroll[0] + vis) g_scroll[0] = g_sel[0] - vis + 1;
+    clampScroll(0, total, vis);
 
     for (int r = 0; r < vis && g_scroll[0] + r < total; r++) {
         int i = g_scroll[0] + r;
-        Item& it = g_inst[i];
+        const Item& it = g_inst[i];
         int ry = y + r * (ROW_H + ROW_GAP);
         bool sel = (i == g_sel[0]);
         drawRowBg(x, ry, w, sel);
 
-        roundRect(x + 18, ry + 24, 58, 24, 8, sel ? C_ACCENT : C_LINE);
-        drawText(x + 26, ry + 28, kindBadge(it.kind), sel ? C_RGB(10, 14, 20) : C_DIM, 1);
+        const char* lbl = (it.db >= 0) ? kDb[it.db].icon : kindText(it.kind);
+        uint32_t col = (it.db >= 0) ? kDb[it.db].color : C_LINE;
+        drawBadge(x + 16, ry + 15, 56, lbl, col);
 
-        drawText(x + 90, ry + 8, it.name.c_str(), C_TEXT, 2);
+        drawT(x + 88, ry + 8, it.name, C_TEXT, true);
 
         std::string sub = it.sub;
         if (it.kind == KIND_SYS) sub += it.enabled ? ("  ·  " + std::string(L(S_ON))) : ("  ·  " + std::string(L(S_OFF)));
         if (!it.verLocal.empty()) sub += "  ·  " + std::string(L(S_LOCAL)) + " " + it.verLocal;
-        drawText(x + 90, ry + 44, sub.c_str(), it.enabled ? C_DIM : C_BAD, 1);
+        drawT(x + 88, ry + 46, sub, it.enabled ? C_DIM : C_BAD);
 
         const char* vt = verdictText(it.verdict);
-        int vw = textW(vt, 1) + 24;
-        int vx = x + w - vw - 18;
+        int vw = pillWidth(vt);
+        int vx = x + w - vw - 16;
         uint32_t vc = verdictColor(it.verdict);
-        roundRect(vx, ry + 12, vw, 26, 13, C_PANEL);
-        roundRectOutline(vx, ry + 12, vw, 26, 13, vc, 1);
-        drawText(vx + 12, ry + 16, vt, vc, 1);
+        roundRect(vx, ry + 12, vw, 36, 18, C_PANEL);
+        roundRectOutline(vx, ry + 12, vw, 36, 18, vc, 1);
+        drawT(vx + 12, ry + 15, vt, vc);
 
         std::string lv = std::string(L(S_LATEST)) + " " + (it.vLatest.empty() ? std::string("-") : it.vLatest);
-        drawText(vx, ry + 44, lv.c_str(), C_DIM, 1);
+        drawT(vx, ry + 50, lv, C_DIM);
     }
-    drawScrollbar(x + w - 8, y, h, total, vis, g_scroll[0]);
+    drawScrollbar(x + w - 10, y, h, total, vis, g_scroll[0]);
 }
 
 // ------------------------------------------------------------------ 页：推荐
@@ -750,14 +1110,11 @@ static void drawRecommend()
 {
     int x, y, w, h;
     listArea(x, y, w, h);
-    if (g_rec.empty()) { drawText(x, y + 40, L(S_EMPTY), C_DIM, 2); return; }
+    if (g_rec.empty()) { drawT(x + 20, y + 40, L(S_EMPTY), C_DIM); return; }
 
     int vis = visibleRows(h);
     int total = (int)g_rec.size();
-    if (g_sel[1] >= total) g_sel[1] = total - 1;
-    if (g_sel[1] < 0) g_sel[1] = 0;
-    if (g_sel[1] < g_scroll[1]) g_scroll[1] = g_sel[1];
-    if (g_sel[1] >= g_scroll[1] + vis) g_scroll[1] = g_sel[1] - vis + 1;
+    clampScroll(1, total, vis);
 
     for (int r = 0; r < vis && g_scroll[1] + r < total; r++) {
         int i = g_scroll[1] + r;
@@ -766,176 +1123,316 @@ static void drawRecommend()
         bool sel = (i == g_sel[1]);
         drawRowBg(x, ry, w, sel);
 
-        roundRect(x + 18, ry + 24, 58, 24, 8, sel ? C_ACCENT : C_LINE);
-        drawText(x + 26, ry + 28, kindBadge(e.kind), sel ? C_RGB(10, 14, 20) : C_DIM, 1);
-
-        drawText(x + 90, ry + 8, e.name, C_TEXT, 2);
+        drawBadge(x + 16, ry + 15, 56, e.icon, e.color);
+        drawT(x + 88, ry + 8, e.name, C_TEXT, true);
 
         std::string sub = std::string(L(S_LATEST)) + " " + e.latest + "  ·  " + e.date;
         if (e.essential) sub = std::string(L(S_ESSENTIAL)) + "  ·  " + sub;
-        drawText(x + 90, ry + 44, sub.c_str(), C_DIM, 1);
+        drawT(x + 88, ry + 46, sub, C_DIM);
 
-        bool inst = installedWithKey(e.key);
-        const char* vt = inst ? ((g_lang == LNG_ZH) ? "已安装" : (g_lang == LNG_EN) ? "installed" : "установлено")
-                              : L(S_NOTINST);
+        bool inst = installedByDb(g_rec[i]) != nullptr;
+        const char* vt = inst ? L(S_INSTALLED) : L(S_NOTINST);
         uint32_t vc = inst ? C_OK : C_WARN;
-        int vw = textW(vt, 1) + 24;
-        int vx = x + w - vw - 18;
-        roundRect(vx, ry + 12, vw, 26, 13, C_PANEL);
-        roundRectOutline(vx, ry + 12, vw, 26, 13, vc, 1);
-        drawText(vx + 12, ry + 16, vt, vc, 1);
+        int vw = pillWidth(vt);
+        int vx = x + w - vw - 16;
+        roundRect(vx, ry + 12, vw, 36, 18, C_PANEL);
+        roundRectOutline(vx, ry + 12, vw, 36, 18, vc, 1);
+        drawT(vx + 12, ry + 15, vt, vc);
     }
-    drawScrollbar(x + w - 8, y, h, total, vis, g_scroll[1]);
+    drawScrollbar(x + w - 10, y, h, total, vis, g_scroll[1]);
 }
 
-// ------------------------------------------------------------------ 页：崩溃
-static void drawCrashList()
+// ------------------------------------------------------------------ 页：引导 hekate
+static std::string findHekatePayload()
+{
+    const char* names[] = {
+        "/hekate_ctcaer_6.5.6.bin", "/hekate.bin", "/payload.bin",
+        "/bootloader/payloads/hekate.bin", "/bootloader/payloads/hekate_ctcaer_6.5.6.bin",
+        "/payloads/hekate.bin"
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        std::string q = std::string(ROOT) + names[i];
+        if (fileExists(q)) return q;
+    }
+    std::vector<std::string> fl = listDir(std::string(ROOT) + "/");
+    for (size_t i = 0; i < fl.size(); i++) {
+        std::string f = toLower(fl[i]);
+        if (f.size() > 7 && f.compare(0, 6, "hekate") == 0 && endsWith(f, ".bin"))
+            return std::string(ROOT) + "/" + fl[i];
+    }
+    return std::string();
+}
+
+static void drawBootPage()
 {
     int x, y, w, h;
     listArea(x, y, w, h);
-    if (g_crash.empty()) {
-        drawText(x, y + 40, L(S_CRASH_EMPTY), C_DIM, 2);
-        drawText(x, y + 92, "atmosphere/fatal_errors", C_DIM, 1);
+
+    std::string dst = std::string(ROOT) + "/atmosphere/reboot_payload.bin";
+    bool ready = fileExists(dst);
+    std::string src = findHekatePayload();
+
+    // 卡 1：重启到 hekate
+    int c1 = y, h1 = 196;
+    roundRect(x, c1, w, h1, 18, C_PANEL);
+    roundRectOutline(x, c1, w, h1, 18, ready ? C_OK : C_WARN, 2);
+
+    drawT(x + 24, c1 + 14, L(S_RB_TITLE), C_TEXT, true);
+
+    const char* st = ready ? L(S_RB_OK) : L(S_RB_MISS);
+    uint32_t stc = ready ? C_OK : C_WARN;
+    int sw = pillWidth(st);
+    int sx = x + w - sw - 20;
+    roundRect(sx, c1 + 12, sw, 36, 18, C_PANEL2);
+    roundRectOutline(sx, c1 + 12, sw, 36, 18, stc, 1);
+    drawT(sx + 12, c1 + 15, st, stc);
+
+    drawT(x + 24, c1 + 56, "atmosphere/reboot_payload.bin", C_ACCENT);
+
+    if (ready) {
+        long long sz = fileSize(dst);
+        char b[160];
+        snprintf(b, sizeof(b), "%s   %s", fmtKB((unsigned long long)(sz > 0 ? sz : 0)).c_str(), fmtDate(fileMTime(dst)).c_str());
+        drawT(x + 24, c1 + 92, b, C_DIM);
+    }
+    drawWrapped(x + 24, c1 + 126, w - 48, L(S_RB_HINT), C_DIM);
+
+    // 卡 2：动作说明
+    int c2 = c1 + h1 + 12;
+    int h2 = 112;
+    roundRect(x, c2, w, h2, 18, C_PANEL);
+    roundRectOutline(x, c2, w, h2, 18, C_LINE, 1);
+
+    int kw = textW("A") + 18;
+    roundRect(x + 24, c2 + 14, kw, 36, 10, C_PANEL2);
+    roundRectOutline(x + 24, c2 + 14, kw, 36, 10, C_LINE, 1);
+    drawT(x + 33, c2 + 18, "A", C_ACCENT, true);
+    drawT(x + 24 + kw + 14, c2 + 14, L(S_RB_ACTION), C_TEXT, true);
+
+    std::string srcShow = src.empty() ? std::string("-") : src.substr(5);
+    drawT(x + 24, c2 + 60, std::string(L(S_RB_SRC)) + "   " + srcShow, src.empty() ? C_BAD : C_DIM);
+    drawT(x + 24, c2 + 92, std::string("X  ") + L(S_RB_PREP), C_DIM);
+
+    // 卡 3：U 盘模式说明
+    int c3 = c2 + h2 + 12;
+    int h3 = y + h - c3;
+    if (h3 > 110) {
+        roundRect(x, c3, w, h3, 18, C_PANEL);
+        roundRectOutline(x, c3, w, h3, 18, C_ACCENT2, 1);
+        drawT(x + 24, c3 + 14, L(S_RB_UMS), C_TEXT);
+    }
+}
+
+static void setBootwait(const char* val)
+{
+    std::string p = std::string(ROOT) + "/bootloader/hekate_ipl.ini";
+    std::string s = readFileSmall(p, 16384);
+    if (s.empty()) return;
+    if (!fileExists(p + ".bak")) copyFile(p, p + ".bak");
+
+    std::string out;
+    size_t pos = 0;
+    bool done = false;
+    while (pos <= s.size()) {
+        size_t nl = s.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? s.substr(pos) : s.substr(pos, nl - pos);
+        std::string trimmed = line;
+        while (!trimmed.empty() && (trimmed.back() == '\r' || trimmed.back() == ' ')) trimmed.pop_back();
+        if (!done && trimmed.compare(0, 9, "bootwait=") == 0) {
+            line = std::string("bootwait=") + val;
+            done = true;
+        }
+        out += line;
+        if (nl == std::string::npos) break;
+        out += "\n";
+        pos = nl + 1;
+    }
+    if (!done) {
+        size_t c = out.find("[config]");
+        if (c != std::string::npos) {
+            size_t e = out.find('\n', c);
+            if (e != std::string::npos) out.insert(e + 1, std::string("bootwait=") + val + "\n");
+        }
+    }
+    writeFileAll(p, out);
+}
+
+static void preparePayload(bool doReboot)
+{
+    std::string dst = std::string(ROOT) + "/atmosphere/reboot_payload.bin";
+
+    if (!fileExists(dst)) {
+        std::string src = findHekatePayload();
+        if (src.empty()) { toast(L(S_RB_MISS)); return; }
+        if (!copyFile(src, dst)) { toast(L(S_EXPORT_FAIL)); return; }
+    }
+
+    if (!doReboot) { toast(L(S_RB_OK)); return; }
+
+    setBootwait("15");
+
+    if (R_FAILED(bpcInitialize())) { toast(L(S_EXPORT_FAIL)); return; }
+    bpcRebootSystem();
+}
+
+// ------------------------------------------------------------------ 页：诊断
+static void drawDiag()
+{
+    int x, y, w, h;
+    listArea(x, y, w, h);
+
+    if (!g_diagDone) {
+        drawT(x + 20, y + 40, L(S_DIAG_SCANNING), C_DIM);
         return;
     }
-    int vis = visibleRows(h);
-    int total = (int)g_crash.size();
-    if (g_sel[3] >= total) g_sel[3] = total - 1;
-    if (g_sel[3] < 0) g_sel[3] = 0;
-    if (g_sel[3] < g_scroll[3]) g_scroll[3] = g_sel[3];
-    if (g_sel[3] >= g_scroll[3] + vis) g_scroll[3] = g_sel[3] - vis + 1;
 
-    for (int r = 0; r < vis && g_scroll[2] + r < total; r++) {
+    int vis = visibleRows(h);
+    int total = (int)g_diag.size();
+    clampScroll(3, total, vis);
+
+    for (int r = 0; r < vis && g_scroll[3] + r < total; r++) {
         int i = g_scroll[3] + r;
-        const std::string& p = g_crash[i];
+        const Diag& d = g_diag[i];
         int ry = y + r * (ROW_H + ROW_GAP);
         bool sel = (i == g_sel[3]);
         drawRowBg(x, ry, w, sel);
 
-        std::string fn = p;
-        size_t sl = p.find_last_of('/');
-        if (sl != std::string::npos) fn = p.substr(sl + 1);
+        uint32_t col = (d.level == 0) ? C_OK : (d.level == 1) ? C_WARN : C_BAD;
+        const char* lbl = (d.level == 0) ? "OK" : (d.level == 1) ? "!" : "X";
+        drawBadge(x + 16, ry + 15, 56, lbl, col);
 
-        roundRect(x + 18, ry + 24, 58, 24, 8, sel ? C_BAD : C_LINE);
-        drawText(x + 26, ry + 28, "BIN", sel ? C_RGB(10, 14, 20) : C_DIM, 1);
+        drawT(x + 88, ry + 8, L(d.title), C_TEXT, true);
+        if (!d.detail.empty()) drawT(x + 88, ry + 46, d.detail, C_DIM);
 
-        drawText(x + 90, ry + 8, fn.c_str(), C_TEXT, 2);
-
-        std::string sub = fmtDate(fileMTime(p));
-        struct stat st;
-        if (stat(p.c_str(), &st) == 0) {
-            char b[64];
-            snprintf(b, sizeof(b), "  ·  %ld KB", (long)(st.st_size / 1024));
-            sub += b;
-        }
-        drawText(x + 90, ry + 44, sub.c_str(), C_DIM, 1);
+        const char* lv = (d.level == 0) ? L(S_LEVEL_OK) : (d.level == 1) ? L(S_LEVEL_WARN) : L(S_LEVEL_BAD);
+        int vw = pillWidth(lv);
+        int vx = x + w - vw - 16;
+        roundRect(vx, ry + 12, vw, 36, 18, C_PANEL);
+        roundRectOutline(vx, ry + 12, vw, 36, 18, col, 1);
+        drawT(vx + 12, ry + 15, lv, col);
     }
-    drawScrollbar(x + w - 8, y, h, total, vis, g_scroll[3]);
+    drawScrollbar(x + w - 10, y, h, total, vis, g_scroll[3]);
 }
 
-// ------------------------------------------------------------------ 页：引导 hekate
-static void drawCard(int x, int y, int w, int h, bool accent)
-{
-    roundRect(x, y, w, h, 16, C_PANEL);
-    roundRectOutline(x, y, w, h, 16, accent ? C_ACCENT : C_LINE, accent ? 2 : 1);
-}
-
-static void drawReboot()
-{
-    int x, y, w, h;
-    listArea(x, y, w, h);
-
-    int cardH = 156;
-    int gap = 16;
-
-    // 卡 1：重启到 hekate
-    std::string dst = std::string(ROOT) + "/atmosphere/reboot_payload.bin";
-    bool ready = fileExists(dst);
-    int c1 = y;
-    drawCard(x, c1, w, cardH, ready);
-    drawText(x + 24, c1 + 18, L(S_RB_TITLE), C_TEXT, 2);
-
-    const char* st = ready ? L(S_RB_OK) : L(S_RB_MISS);
-    uint32_t stc = ready ? C_OK : C_WARN;
-    int sw = textW(st, 1) + 24;
-    roundRect(x + w - sw - 24, c1 + 20, sw, 26, 13, C_PANEL2);
-    roundRectOutline(x + w - sw - 24, c1 + 20, sw, 26, 13, stc, 1);
-    drawText(x + w - sw - 12, c1 + 24, st, stc, 1);
-
-    drawText(x + 24, c1 + 56, "atmosphere/reboot_payload.bin", C_ACCENT, 2);
-
-    if (ready) {
-        struct stat sb;
-        char b[160];
-        long sz = 0;
-        if (stat(dst.c_str(), &sb) == 0) sz = (long)sb.st_size;
-        snprintf(b, sizeof(b), "%ld KB   %s", sz / 1024, fmtDate(fileMTime(dst)).c_str());
-        drawText(x + 24, c1 + 96, b, C_DIM, 1);
-        drawWrapped(x + 24, c1 + 122, w - 200, L(S_RB_HINT), C_DIM, 1);
-    } else {
-        drawWrapped(x + 24, c1 + 96, w - 200, L(S_RB_MISS), C_WARN, 1);
-    }
-
-    int aw = textW("A", 1) + 16;
-    roundRect(x + w - 148, c1 + 110, aw, 26, 8, C_PANEL2);
-    drawText(x + w - 140, c1 + 114, "A", C_ACCENT, 1);
-    drawText(x + w - 148 + aw + 8, c1 + 114, L(S_LAUNCH), C_TEXT, 1);
-
-    // 卡 2：U 盘模式说明
-    int c2 = c1 + cardH + gap;
-    if (c2 + 150 <= y + h) {
-        drawCard(x, c2, w, 150, false);
-        drawText(x + 24, c2 + 18, L(S_UMS_TITLE), C_TEXT, 2);
-        drawWrapped(x + 24, c2 + 60, w - 48, L(S_UMS_HINT), C_TEXT, 1);
-    }
-
-    // 卡 3：当前 payload 候选
-    int c3 = c2 + 150 + gap;
-    if (c3 + 96 <= y + h) {
-        drawCard(x, c3, w, 96, false);
-        drawText(x + 24, c3 + 16, L(S_RB_SRC), C_DIM, 1);
-        std::string cand;
-        const char* names[4] = { "hekate_ctcaer_6.5.6.bin", "payload.bin", "bootloader/payloads/hekate.bin", "boot.dat" };
-        for (int i = 0; i < 4 && cand.empty(); i++) {
-            std::string q = std::string(ROOT) + "/" + names[i];
-            if (fileExists(q)) cand = names[i];
-        }
-        drawText(x + 24, c3 + 46, cand.empty() ? "-" : cand.c_str(), cand.empty() ? C_BAD : C_ACCENT, 1);
-    }
-}
-
-static void preparePayload(bool doReboot);
-
-// ------------------------------------------------------------------ 页：关于// ------------------------------------------------------------------ 页：关于
+// ------------------------------------------------------------------ 页：关于
 static void drawAbout()
 {
     int x, y, w, h;
     listArea(x, y, w, h);
-    roundRect(x, y, w, h, 16, C_PANEL);
-    roundRectOutline(x, y, w, h, 16, C_LINE, 1);
+    roundRect(x, y, w, h, 18, C_PANEL);
+    roundRectOutline(x, y, w, h, 18, C_LINE, 1);
 
-    int cy = y + 28;
-    drawText(x + 28, cy, "Plugin Manager 2.0.0", C_TEXT, 2);
+    int cy = y + 24;
+    drawT(x + 28, cy, "Plugin Manager 3.0.0", C_TEXT, true);
     cy += 48;
 
-    cy = drawWrapped(x + 28, cy, w - 56, L(S_ABOUT), C_DIM, 1) + 16;
+    cy = drawWrapped(x + 28, cy, w - 56, L(S_ABOUT), C_DIM) + 12;
     fillRect(x + 28, cy, w - 56, 1, C_LINE);
-    cy += 20;
+    cy += 16;
 
-    drawText(x + 28, cy, L(S_HELP), C_ACCENT, 1);
-    cy += 30;
-    cy = drawWrapped(x + 28, cy, w - 56, L(S_HELP), C_TEXT, 1) + 16;
+    drawT(x + 28, cy, L(S_HELP), C_ACCENT, true);
+    cy += 44;
+    cy = drawWrapped(x + 28, cy, w - 56, L(S_RB_UMS), C_TEXT) + 12;
 
     fillRect(x + 28, cy, w - 56, 1, C_LINE);
-    cy += 20;
+    cy += 16;
 
-    char b[200];
-    snprintf(b, sizeof(b), "%s: %s     %s: %d     %s: %s",
+    char b[256];
+    snprintf(b, sizeof(b), "%s  %s     %s  %d     %s  %s",
              L(S_FW), g_fw.c_str(), L(S_PLUGINS), (int)g_inst.size(), L(S_DBDATE), DB_DATE);
-    drawText(x + 28, cy, b, C_DIM, 1);
+    drawT(x + 28, cy, b, C_DIM);
+    cy += 38;
+    drawT(x + 28, cy, L(S_TOUCH), C_DIM);
 }
 
-// ------------------------------------------------------------------ 详情
+// ------------------------------------------------------------------ 详情面板
+static void drawPanelBg(int x, int y, int w, int h, uint32_t accent)
+{
+    roundRectBlend(x - 10, y + 12, w + 20, h, 26, C_BLACK, 110);
+    roundRect(x, y, w, h, 22, C_PANEL);
+    roundRectOutline(x, y, w, h, 22, C_LINE, 1);
+    vGrad(x + 24, y + 1, w - 48, 4, accent, C_ACCENT2);
+}
+
+static void drawItemDetail()
+{
+    if (g_detailIdx < 0 || g_detailIdx >= (int)g_inst.size()) { g_detailKind = 0; return; }
+    const Item& it = g_inst[g_detailIdx];
+
+    int pw = 1040, ph = 580;
+    int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2 + 4;
+    drawPanelBg(x, y, pw, ph, C_ACCENT);
+
+    const char* lbl = (it.db >= 0) ? kDb[it.db].icon : kindText(it.kind);
+    uint32_t col = (it.db >= 0) ? kDb[it.db].color : C_LINE;
+    drawBadge(x + 32, y + 28, 64, lbl, col);
+    drawT(x + 112, y + 22, it.name, C_TEXT, true);
+    drawT(x + 112, y + 64, std::string(kindText(it.kind)) + "  ·  " + it.sub, C_DIM);
+
+    int cy = y + 116;
+    char b[384];
+
+    snprintf(b, sizeof(b), "%s   %s", L(S_LOCAL_VER), it.verLocal.empty() ? "-" : it.verLocal.c_str());
+    drawT(x + 32, cy, b, C_TEXT); cy += 38;
+
+    snprintf(b, sizeof(b), "%s   %s   (%s)", L(S_LATEST_VER), it.vLatest.empty() ? "-" : it.vLatest.c_str(),
+             it.rDate.empty() ? "-" : it.rDate.c_str());
+    drawT(x + 32, cy, b, C_TEXT); cy += 38;
+
+    if (it.kind == KIND_SYS) {
+        snprintf(b, sizeof(b), "%s   %s %s", L(S_STATUS), it.enabled ? L(S_ON) : L(S_OFF), it.enabled ? "" : L(S_REBOOT_NEEDED));
+        drawT(x + 32, cy, b, it.enabled ? C_OK : C_BAD); cy += 38;
+    }
+
+    uint32_t vc = verdictColor(it.verdict);
+    roundRect(x + 32, cy, pw - 64, 50, 14, C_PANEL2);
+    roundRectOutline(x + 32, cy, pw - 64, 50, 14, vc, 1);
+    drawT(x + 48, cy + 8, L(S_VERDICT), C_DIM);
+    drawT(x + 150, cy + 8, verdictText(it.verdict), vc, true);
+    cy += 66;
+
+    if (it.db >= 0) {
+        const DbEntry& e = kDb[it.db];
+        cy = drawWrapped(x + 32, cy, pw - 64, e.desc[g_lang], C_TEXT) + 8;
+        if (e.url && e.url[0]) drawT(x + 32, cy, e.url, C_ACCENT);
+    }
+}
+
+static void drawRecDetail()
+{
+    if (g_detailIdx < 0 || g_detailIdx >= (int)g_rec.size()) { g_detailKind = 0; return; }
+    const DbEntry& e = kDb[g_rec[g_detailIdx]];
+    bool inst = installedByDb(g_rec[g_detailIdx]) != nullptr;
+
+    int pw = 1040, ph = 580;
+    int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2 + 4;
+    drawPanelBg(x, y, pw, ph, e.color);
+
+    drawBadge(x + 32, y + 28, 64, e.icon, e.color);
+    drawT(x + 112, y + 22, e.name, C_TEXT, true);
+    drawT(x + 112, y + 64, std::string(kindText(e.kind)) + (e.essential ? ("  ·  " + std::string(L(S_ESSENTIAL))) : ""), C_DIM);
+
+    int cy = y + 116;
+    char b[256];
+    snprintf(b, sizeof(b), "%s   %s   ·   %s", L(S_LATEST), e.latest, e.date);
+    drawT(x + 32, cy, b, C_ACCENT); cy += 42;
+
+    const char* pst = inst ? L(S_INSTALLED) : L(S_NOTINST);
+    uint32_t pc = inst ? C_OK : C_WARN;
+    int psw = pillWidth(pst);
+    roundRect(x + 32, cy, psw, 36, 18, C_PANEL2);
+    roundRectOutline(x + 32, cy, psw, 36, 18, pc, 1);
+    drawT(x + 44, cy + 3, pst, pc);
+    cy += 54;
+
+    cy = drawWrapped(x + 32, cy, pw - 64, e.desc[g_lang], C_TEXT) + 14;
+    fillRect(x + 32, cy, pw - 64, 1, C_LINE);
+    cy += 16;
+
+    cy = drawWrapped(x + 32, cy, pw - 64, L(S_INSTALL_DESC), C_DIM) + 10;
+    if (e.url && e.url[0]) drawT(x + 32, cy, e.url, C_ACCENT);
+}
+
 static void crashParse(const std::string& path, std::string& tid, std::string& advice, std::string& raws)
 {
     std::string data = readFileSmall(path, 256 * 1024);
@@ -956,7 +1453,7 @@ static void crashParse(const std::string& path, std::string& tid, std::string& a
     }
 
     std::string cur;
-    for (size_t i = 0; i < data.size() && raws.size() < 700; i++) {
+    for (size_t i = 0; i < data.size() && raws.size() < 600; i++) {
         unsigned char c = (unsigned char)data[i];
         if (c >= 32 && c < 127) cur += (char)c;
         else {
@@ -976,96 +1473,73 @@ static void crashParse(const std::string& path, std::string& tid, std::string& a
     else advice = L(S_ADV_GENERIC);
 }
 
-static void drawItemDetail(const Item& it)
-{
-    int pw = 980, ph = 560;
-    int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2 + 4;
-
-    roundRectBlend(x - 8, y + 10, pw + 16, ph, 24, C_BLACK, 95);
-    roundRect(x, y, pw, ph, 20, C_PANEL);
-    roundRectOutline(x, y, pw, ph, 20, C_LINE, 1);
-    vGrad(x + 1, y + 1, pw - 2, 4, C_ACCENT, C_ACCENT2);
-
-    drawText(x + 32, y + 26, it.name.c_str(), C_TEXT, 2);
-
-    roundRect(x + 32, y + 74, 58, 24, 8, C_LINE);
-    drawText(x + 40, y + 78, kindBadge(it.kind), C_DIM, 1);
-
-    int cy = y + 118;
-    char b[320];
-
-    snprintf(b, sizeof(b), "%s   %s", L(S_PATH), it.sub.c_str());
-    drawText(x + 32, cy, b, C_DIM, 1); cy += 30;
-
-    snprintf(b, sizeof(b), "%s   %s%s", L(S_LOCAL),
-             it.verLocal.empty() ? "-" : it.verLocal.c_str(),
-             (it.kind == KIND_SYS) ? (it.enabled ? "   (启用)" : "   (停用)") : "");
-    drawText(x + 32, cy, b, C_TEXT, 1); cy += 30;
-
-    snprintf(b, sizeof(b), "%s   %s", L(S_LATEST), it.vLatest.empty() ? "-" : it.vLatest.c_str());
-    drawText(x + 32, cy, b, C_TEXT, 1); cy += 30;
-
-    snprintf(b, sizeof(b), "%s   %s", L(S_RELEASE), it.rDate.empty() ? "-" : it.rDate.c_str());
-    drawText(x + 32, cy, b, C_DIM, 1); cy += 36;
-
-    uint32_t vc = verdictColor(it.verdict);
-    roundRect(x + 32, cy, pw - 64, 46, 12, C_PANEL2);
-    roundRectOutline(x + 32, cy, pw - 64, 46, 12, vc, 1);
-    drawText(x + 48, cy + 14, L(S_VERDICT), C_DIM, 1);
-    drawText(x + 150, cy + 14, verdictText(it.verdict), vc, 1);
-    cy += 66;
-
-    if (it.db >= 0) {
-        const DbEntry& e = kDb[it.db];
-        cy = drawWrapped(x + 32, cy, pw - 64, e.desc[g_lang], C_TEXT, 1) + 10;
-        if (e.url && e.url[0]) drawText(x + 32, cy, e.url, C_ACCENT, 1);
-    }
-}
-
 static void drawCrashDetail()
 {
-    int idx = g_sel[3];
-    if (idx < 0 || idx >= (int)g_crash.size()) { g_detail = false; return; }
+    if (g_detailIdx < 0 || g_detailIdx >= (int)g_crash.size()) { g_detailKind = 0; return; }
+    const std::string& p = g_crash[g_detailIdx];
 
     std::string tid, advice, raws;
-    crashParse(g_crash[idx], tid, advice, raws);
+    crashParse(p, tid, advice, raws);
 
-    int pw = 1020, ph = 580;
+    int pw = 1040, ph = 580;
     int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2 + 4;
+    drawPanelBg(x, y, pw, ph, C_BAD);
 
-    roundRectBlend(x - 8, y + 10, pw + 16, ph, 24, C_BLACK, 95);
-    roundRect(x, y, pw, ph, 20, C_PANEL);
-    roundRectOutline(x, y, pw, ph, 20, C_LINE, 1);
-    vGrad(x + 1, y + 1, pw - 2, 4, C_BAD, C_WARN);
-
-    std::string p = g_crash[idx];
     std::string fn = p;
     size_t sl = p.find_last_of('/');
     if (sl != std::string::npos) fn = p.substr(sl + 1);
-    drawText(x + 32, y + 26, fn.c_str(), C_TEXT, 2);
+    drawT(x + 32, y + 24, fn, C_TEXT, true);
 
-    int cy = y + 84;
-    char b[320];
-    snprintf(b, sizeof(b), "%s   %s", L(S_CRASH_TID), tid.empty() ? "-" : tid.c_str());
-    drawText(x + 32, cy, b, tid.empty() ? C_DIM : C_WARN, 1);
-    cy += 34;
+    int cy = y + 82;
+    drawT(x + 32, cy, std::string(L(S_CRASH_TID)) + "   " + (tid.empty() ? "-" : tid), tid.empty() ? C_DIM : C_WARN);
+    cy += 42;
 
-    drawText(x + 32, cy, L(S_ADVICE), C_ACCENT, 1);
-    cy += 28;
-    cy = drawWrapped(x + 32, cy, pw - 64, advice.c_str(), C_TEXT, 1) + 14;
+    drawT(x + 32, cy, L(S_ADVICE), C_ACCENT, true);
+    cy += 40;
+    cy = drawWrapped(x + 32, cy, pw - 64, advice, C_TEXT) + 10;
 
     fillRect(x + 32, cy, pw - 64, 1, C_LINE);
-    cy += 16;
-    drawText(x + 32, cy, "raw", C_DIM, 1);
-    cy += 26;
-    drawWrapped(x + 32, cy, pw - 64, raws.empty() ? "-" : raws.c_str(), C_DIM, 1);
+    cy += 14;
+    drawWrapped(x + 32, cy, pw - 64, raws.empty() ? "-" : raws, C_DIM);
+}
+
+static void drawDiagDetail()
+{
+    if (g_detailIdx < 0 || g_detailIdx >= (int)g_diag.size()) { g_detailKind = 0; return; }
+    const Diag& d = g_diag[g_detailIdx];
+    uint32_t col = (d.level == 0) ? C_OK : (d.level == 1) ? C_WARN : C_BAD;
+
+    int pw = 1040, ph = 640;
+    int x = (SCR_W - pw) / 2, y = 40;
+    drawPanelBg(x, y, pw, ph, col);
+
+    drawT(x + 32, y + 24, L(d.title), C_TEXT, true);
+
+    int cy = y + 80;
+    if (d.isErrtable) {
+        drawWrapped(x + 32, cy, pw - 64, L(S_ERRTABLE_TXT), C_TEXT);
+        return;
+    }
+
+    if (!d.detail.empty()) {
+        drawT(x + 32, cy, d.detail, C_DIM);
+        cy += 44;
+    }
+
+    if (d.advice >= 0) {
+        drawT(x + 32, cy, L(S_ADVICE), C_ACCENT, true);
+        cy += 40;
+        drawWrapped(x + 32, cy, pw - 64, L(d.advice), C_TEXT);
+    }
 }
 
 static void drawDetail()
 {
-    blendRect(0, 0, SCR_W, SCR_H, C_BLACK, 175);
-    if (g_detailCrash) drawCrashDetail();
-    else if (g_detailIdx >= 0 && g_detailIdx < (int)g_inst.size()) drawItemDetail(g_inst[g_detailIdx]);
+    blendRect(0, 0, SCR_W, SCR_H, C_BLACK, 190);
+    if (g_detailKind == 1) drawItemDetail();
+    else if (g_detailKind == 2) drawRecDetail();
+    else if (g_detailKind == 3) drawCrashDetail();
+    else if (g_detailKind == 4) drawDiagDetail();
 }
 
 // ------------------------------------------------------------------ 总绘
@@ -1077,47 +1551,45 @@ static void renderFrame()
 
     if (g_tab == 0) drawInstalled();
     else if (g_tab == 1) drawRecommend();
-    else if (g_tab == 2) drawReboot();
-    else if (g_tab == 3) drawCrashList();
+    else if (g_tab == 2) drawBootPage();
+    else if (g_tab == 3) drawDiag();
     else drawAbout();
 
     drawFooter();
     drawToast();
-    if (g_detail) drawDetail();
+    if (g_detailKind) drawDetail();
 }
 
 // ------------------------------------------------------------------ 动作
-static void openDetailInst(int idx)
+static void toggleModule(int idx)
 {
-    g_detail = true;
-    g_detailCrash = false;
-    g_detailIdx = idx;
-}
+    if (idx < 0 || idx >= (int)g_inst.size()) return;
+    Item& it = g_inst[idx];
+    if (it.kind != KIND_SYS) { toast(L(S_EMPTY)); return; }
 
-static void saveLinks()
-{
-    mkdir((std::string(ROOT) + "/switch/PluginManager").c_str(), 0777);
-    std::string path = std::string(ROOT) + "/switch/PluginManager/links.txt";
-    FILE* f = fopen(path.c_str(), "w");
-    if (!f) { toast(L(S_EXPORT_FAIL)); return; }
-    for (size_t i = 0; i < g_rec.size(); i++) {
-        const DbEntry& e = kDb[g_rec[i]];
-        fprintf(f, "%-22s %-10s %s\n", e.name, e.latest, (e.url && e.url[0]) ? e.url : "-");
+    std::string dir = std::string(ROOT) + "/atmosphere/contents/" + it.key + "/flags";
+    std::string on  = dir + "/boot2.flag";
+    std::string off = dir + "/boot2.flag.off";
+
+    if (it.enabled) {
+        if (rename(on.c_str(), off.c_str()) == 0) { it.enabled = false; toast(L(S_TOGGLED_OFF)); }
+        else toast(L(S_EXPORT_FAIL));
+    } else {
+        if (rename(off.c_str(), on.c_str()) == 0) { it.enabled = true; toast(L(S_TOGGLED_ON)); }
+        else toast(L(S_EXPORT_FAIL));
     }
-    fclose(f);
-    toast(L(S_LINK_SAVED));
 }
 
 static void exportCrash()
 {
     if (g_crash.empty()) { toast(L(S_CRASH_EMPTY)); return; }
-    int idx = g_sel[3];
+    int idx = g_detailIdx;
     if (idx < 0 || idx >= (int)g_crash.size()) return;
 
     std::string tid, advice, raws;
     crashParse(g_crash[idx], tid, advice, raws);
 
-    mkdir((std::string(ROOT) + "/switch/PluginManager").c_str(), 0777);
+    mkdirP(std::string(ROOT) + "/switch/PluginManager");
     std::string path = std::string(ROOT) + "/switch/PluginManager/crash_report.txt";
     FILE* f = fopen(path.c_str(), "w");
     if (!f) { toast(L(S_EXPORT_FAIL)); return; }
@@ -1130,61 +1602,12 @@ static void exportCrash()
     toast(L(S_EXPORTED));
 }
 
-static bool copyFile(const std::string& from, const std::string& to)
-{
-    FILE* fi = fopen(from.c_str(), "rb");
-    if (!fi) return false;
-    FILE* fo = fopen(to.c_str(), "wb");
-    if (!fo) { fclose(fi); return false; }
-    char buf[16384];
-    size_t n;
-    bool ok = true;
-    while ((n = fread(buf, 1, sizeof(buf), fi)) > 0) {
-        if (fwrite(buf, 1, n, fo) != n) { ok = false; break; }
-    }
-    fclose(fi);
-    fclose(fo);
-    return ok;
-}
-
-static void preparePayload(bool doReboot)
-{
-    std::string dst = std::string(ROOT) + "/atmosphere/reboot_payload.bin";
-
-    if (!fileExists(dst)) {
-        const char* names[5] = { "hekate_ctcaer_6.5.6.bin", "hekate.bin", "payload.bin",
-                                 "bootloader/payloads/hekate.bin", "payloads/hekate.bin" };
-        std::string src;
-        for (int i = 0; i < 5 && src.empty(); i++) {
-            std::string q = std::string(ROOT) + "/" + names[i];
-            if (fileExists(q)) src = q;
-        }
-        if (src.empty()) {
-            // 根目录扫 hekate*.bin
-            std::vector<std::string> fl = listDir(std::string(ROOT) + "/");
-            for (size_t i = 0; i < fl.size(); i++) {
-                const std::string& f = fl[i];
-                if (f.size() > 7 && f.compare(0, 6, "hekate") == 0 && f.substr(f.size() - 4) == ".bin") {
-                    src = std::string(ROOT) + "/" + f;
-                    break;
-                }
-            }
-        }
-        if (src.empty()) { toast(L(S_RB_MISS)); return; }
-        if (!copyFile(src, dst)) { toast(L(S_EXPORT_FAIL)); return; }
-    }
-
-    if (!doReboot) { toast(L(S_RB_OK)); return; }
-
-    if (R_FAILED(bpcInitialize())) { toast(L(S_EXPORT_FAIL)); return; }
-    bpcRebootSystem();
-}
-
 static void moveSel(int delta)
 {
-    int total = (g_tab == 0) ? (int)g_inst.size()
-              : (g_tab == 1) ? (int)g_rec.size()
-              : (g_tab == 3) ? (int)g_crash.size() : 0;
+    int total = 0;
+    if (g_tab == 0) total = (int)g_inst.size();
+    else if (g_tab == 1) total = (int)g_rec.size();
+    else if (g_tab == 3) total = (int)g_diag.size();
     if (total <= 0) return;
     int& s = g_sel[g_tab];
     s += delta;
@@ -1196,15 +1619,16 @@ static void activate()
 {
     if (g_tab == 0) {
         if (g_inst.empty()) { toast(L(S_EMPTY)); return; }
-        openDetailInst(g_sel[0]);
+        g_detailKind = 1; g_detailIdx = g_sel[0];
     } else if (g_tab == 1) {
-        saveLinks();
+        if (g_rec.empty()) { toast(L(S_EMPTY)); return; }
+        g_detailKind = 2; g_detailIdx = g_sel[1];
     } else if (g_tab == 2) {
         preparePayload(true);
     } else if (g_tab == 3) {
-        if (g_crash.empty()) { toast(L(S_CRASH_EMPTY)); return; }
-        g_detail = true;
-        g_detailCrash = true;
+        if (!g_diagDone) return;
+        if (g_diag.empty()) { toast(L(S_EMPTY)); return; }
+        g_detailKind = 4; g_detailIdx = g_sel[3];
     }
 }
 
@@ -1219,14 +1643,19 @@ static void handleTouch()
     int ty = down ? (int)ts.touches[0].y : 0;
 
     if (down && !prevDown) {
-        if (g_detail) { g_detail = false; prevDown = down; return; }
+        if (g_detailKind) {
+            g_detailKind = 0;
+            prevDown = down;
+            return;
+        }
 
         if (tx < SIDE_W) {
+            int y0 = HEAD_H + 14;
             for (int i = 0; i < 5; i++) {
-                int y = HEAD_H + 16 + i * 68;
-                if (ty >= y && ty <= y + 58) { g_tab = i; break; }
+                int yy = y0 + i * 84;
+                if (ty >= yy && ty <= yy + 70) { g_tab = i; break; }
             }
-        } else {
+        } else if (g_tab == 0 || g_tab == 1 || g_tab == 3) {
             int x, y, w, h;
             listArea(x, y, w, h);
             if (ty >= y) {
@@ -1235,18 +1664,21 @@ static void handleTouch()
                 if (row >= 0 && row < vis) {
                     if (g_tab == 0) {
                         int idx = g_scroll[0] + row;
-                        if (idx < (int)g_inst.size()) { g_sel[0] = idx; openDetailInst(idx); }
+                        if (idx < (int)g_inst.size()) { g_sel[0] = idx; g_detailKind = 1; g_detailIdx = idx; }
                     } else if (g_tab == 1) {
                         int idx = g_scroll[1] + row;
-                        if (idx < (int)g_rec.size()) { g_sel[1] = idx; saveLinks(); }
-                    } else if (g_tab == 2) {
-                        preparePayload(true);
-                    } else if (g_tab == 3) {
+                        if (idx < (int)g_rec.size()) { g_sel[1] = idx; g_detailKind = 2; g_detailIdx = idx; }
+                    } else {
                         int idx = g_scroll[3] + row;
-                        if (idx < (int)g_crash.size()) { g_sel[3] = idx; g_detail = true; g_detailCrash = true; }
+                        if (idx < (int)g_diag.size()) { g_sel[3] = idx; g_detailKind = 4; g_detailIdx = idx; }
                     }
                 }
             }
+        } else if (g_tab == 2) {
+            int x, y, w, h;
+            listArea(x, y, w, h);
+            // 只认第一张卡（重启到 hekate），避免误触重启
+            if (tx >= x && tx <= x + w && ty >= y && ty <= y + 196) preparePayload(true);
         }
     }
     prevDown = down;
@@ -1286,29 +1718,34 @@ int main(int argc, char** argv)
         u64 dn = padGetButtonsDown(&pad);
         u64 held = padGetButtons(&pad);
 
-        if (g_detail) {
+        if (g_detailKind) {
             if (dn & HidNpadButton_Plus) break;
-            if (dn & (HidNpadButton_B | HidNpadButton_A)) g_detail = false;
-            if (g_detailCrash && (dn & HidNpadButton_X)) exportCrash();
+            if (dn & HidNpadButton_B) g_detailKind = 0;
+            else if (dn & HidNpadButton_A) {
+                if (g_detailKind == 2) installEntry(g_rec[g_detailIdx]);
+            } else if (dn & HidNpadButton_X) {
+                if (g_detailKind == 1) toggleModule(g_detailIdx);
+                else if (g_detailKind == 3) exportCrash();
+            }
         } else {
             if (dn & HidNpadButton_Plus) break;
 
             if (dn & (HidNpadButton_Right | HidNpadButton_R)) { g_tab = (g_tab + 1) % 5; holdDir = 0; }
-            if (dn & (HidNpadButton_Left | HidNpadButton_L)) { g_tab = (g_tab + 3) % 5; holdDir = 0; }
+            if (dn & (HidNpadButton_Left | HidNpadButton_L)) { g_tab = (g_tab + 4) % 5; holdDir = 0; }
 
             if (dn & (HidNpadButton_Up | HidNpadButton_StickLUp)) { moveSel(-1); holdDir = -1; holdCnt = 0; }
             if (dn & (HidNpadButton_Down | HidNpadButton_StickLDown)) { moveSel(1); holdDir = 1; holdCnt = 0; }
 
             if (dn & HidNpadButton_A) activate();
             if (dn & HidNpadButton_X) {
-                if (g_tab == 3) exportCrash();
-                else if (g_tab == 2) preparePayload(false);
-                else checkUpdates();
+                if (g_tab == 2) preparePayload(false);
+                else if (g_tab == 3) { g_diagDone = false; }
+                else if (g_tab == 0 || g_tab == 1) checkUpdates();
             }
             if (dn & HidNpadButton_Y) g_lang = (g_lang + 1) % LNG_COUNT;
         }
 
-        if (!g_detail && holdDir != 0) {
+        if (!g_detailKind && holdDir != 0) {
             bool still = (holdDir < 0) ? ((held & (HidNpadButton_Up | HidNpadButton_StickLUp)) != 0)
                                        : ((held & (HidNpadButton_Down | HidNpadButton_StickLDown)) != 0);
             if (!still) { holdDir = 0; holdCnt = 0; }
@@ -1320,7 +1757,14 @@ int main(int argc, char** argv)
 
         handleTouch();
 
-        if (!g_launchNext.empty()) break;
+        if (!g_diagDone && g_tab == 3) {
+            u32 stride = 0;
+            void* base = framebufferBegin(&g_fb, &stride);
+            g_buf = (uint8_t*)base; g_stride = (int)stride;
+            renderFrame();
+            framebufferEnd(&g_fb);
+            runDiag();
+        }
 
         u32 stride = 0;
         void* base = framebufferBegin(&g_fb, &stride);
@@ -1334,9 +1778,5 @@ int main(int argc, char** argv)
 
     netExit();
     framebufferClose(&g_fb);
-
-    if (!g_launchNext.empty()) {
-        envSetNextLoad(g_launchNext.c_str(), g_launchNext.c_str());
-    }
     return 0;
 }
