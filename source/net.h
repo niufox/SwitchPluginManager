@@ -1,20 +1,34 @@
 #pragma once
 #include <string>
+#include <vector>
+#include <stddef.h>
+
+struct AssetInfo {
+    std::string name;
+    std::string url;
+};
 
 struct ReleaseInfo {
     bool ok = false;
     std::string tag;    // 例如 2.6.5
     std::string date;   // YYYY-MM-DD
-    std::string url;    // html_url
-    std::string body;   // 更新说明（截断）
+    std::string url;
+    std::string body;
+    std::vector<AssetInfo> assets;
 };
 
-// 初始化网络（socket + nifm + curl），返回 false 表示完全不可用
 bool netInit();
 void netExit();
 
-// 拉取 GitHub 最新 release：repo 形如 "ppkantorski/Ultrahand-Overlay"
+// 拉取 GitHub 最新 release（含资产列表）
 bool netFetchLatest(const char* repo, ReleaseInfo* out);
 
 // 去掉 tag 前缀 v / V
 std::string netCleanTag(const std::string& tag);
+
+// 进度回调：now/total 字节（total 可能为 0）
+typedef void (*NetProgressFn)(size_t now, size_t total);
+
+// 下载 URL 到 dest（覆盖），失败时 err 里带原因
+bool netDownload(const std::string& url, const std::string& dest,
+                 NetProgressFn cb, std::string* err);

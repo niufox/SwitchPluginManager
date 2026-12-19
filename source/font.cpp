@@ -39,16 +39,22 @@ int font_width(const char* s)
     return w;
 }
 
-static inline void put_px(uint8_t* base, int stride, int sw, int sh,
-                          int x, int y, uint32_t color)
+static inline void blend_px(uint8_t* base, int stride, int sw, int sh,
+                            int x, int y, uint32_t color, uint32_t a)
 {
-    if (x < 0 || y < 0 || x >= sw || y >= sh) return;
+    if (x < 0 || y < 0 || x >= sw || y >= sh || a == 0) return;
     uint32_t* row = (uint32_t*)(base + (size_t)y * (size_t)stride);
-    row[x] = color;
+    uint32_t d = row[x];
+    uint32_t dr = d & 0xFF, dg = (d >> 8) & 0xFF, db = (d >> 16) & 0xFF;
+    uint32_t sr = color & 0xFF, sg = (color >> 8) & 0xFF, sb = (color >> 16) & 0xFF;
+    uint32_t nr = (sr * a + dr * (255 - a)) / 255;
+    uint32_t ng = (sg * a + dg * (255 - a)) / 255;
+    uint32_t nb = (sb * a + db * (255 - a)) / 255;
+    row[x] = nr | (ng << 8) | (nb << 16) | 0xFF000000u;
 }
 
-int font_draw(uint8_t* base, int stride, int sw, int sh,
-              int x, int y, const char* s, uint32_t color)
+static void draw_impl(uint8_t* base, int stride, int sw, int sh,
+                      int x, int y, const char* s, uint32_t color, bool bold)
 {
     int penx = x;
     int peny = y;
@@ -57,29 +63,44 @@ int font_draw(uint8_t* base, int stride, int sw, int sh,
         int n = font_utf8_next(s, &cp);
         if (!n) break;
         s += n;
-        if (cp == '\n') {
-            penx = x;
-            peny += FONT_LINE_H;
-            continue;
-        }
+        if (cp == '\n') { penx = x; peny += FONT_LINE_H; continue; }
         const GlyphInfo* g = font_find(cp);
         if (!g) { penx += FONT_LINE_H / 2; continue; }
-
-        // ox/oy 均为相对"笔位 + 行顶部"的偏移，由生成器直接给出
-        int gx = penx + g->ox;
-        int gy = peny + g->oy;
-
-        int bytes_per_row = (g->w + 7) / 8;
-        for (int row = 0; row < g->h; row++) {
-            const uint8_t* src = g_glyph_bits + g->off + (size_t)row * bytes_per_row;
-            for (int col = 0; col < g->w; col++) {
-                if (src[col >> 3] & (0x80 >> (col & 7)))
-                    put_px(base, stride, sw, sh, gx + col, gy + row, color);
+        if (g->w > 0) {
+            int gx = penx + g->ox;
+            int gy = peny + g->oy;
+            int rowbytes = (g->w + 1) / 2;
+            for (int row = 0; row < g->h; row++) {
+                const uint8_t* src = g_glyph_bits + g->off + (size_t)row * rowbytes;
+                for (int col = 0; col < g->w; col++) {
+                    uint8_t b = src[col >> 1];
+                    uint32_t a = (col & 1) ? (b & 0x0F) : (b >> 4);
+                    if (!a) continue;
+                    uint32_t A = a * 17;   // 0..255
+                    blend_px(base, stride, sw, sh, gx + col, gy + row, color, A);
+                    if (bold) {
+                        blend_px(base, stride, sw, sh, gx + col + 1, gy + row, color, A / 2);
+                        blend_px(base, stride, sw, sh, gx + col, gy + row + 1, color, A / 3);
+                    }
+                }
             }
         }
         penx += g->adv;
     }
-    return penx;
+}
+
+int font_draw(uint8_t* base, int stride, int sw, int sh,
+              int x, int y, const char* s, uint32_t color)
+{
+    draw_impl(base, stride, sw, sh, x, y, s, color, false);
+    return x + font_width(s);
+}
+
+int font_draw_bold(uint8_t* base, int stride, int sw, int sh,
+                   int x, int y, const char* s, uint32_t color)
+{
+    draw_impl(base, stride, sw, sh, x, y, s, color, true);
+    return x + font_width(s);
 }
 
 int font_draw_wrapped(uint8_t* base, int stride, int sw, int sh,
@@ -88,16 +109,14 @@ int font_draw_wrapped(uint8_t* base, int stride, int sw, int sh,
     char line[512];
     int li = 0;
     int penx = 0;
-    int cur_x = x;
     int cur_y = y;
 
     auto flush = [&]() {
         line[li] = 0;
-        if (li > 0) font_draw(base, stride, sw, sh, cur_x, cur_y, line, color);
+        if (li > 0) draw_impl(base, stride, sw, sh, x, cur_y, line, color, false);
         cur_y += FONT_LINE_H;
         li = 0;
         penx = 0;
-        cur_x = x;
     };
 
     while (*s) {
@@ -119,6 +138,6 @@ int font_draw_wrapped(uint8_t* base, int stride, int sw, int sh,
         s += n;
     }
     line[li] = 0;
-    if (li > 0) font_draw(base, stride, sw, sh, cur_x, cur_y, line, color);
+    if (li > 0) draw_impl(base, stride, sw, sh, x, cur_y, line, color, false);
     return cur_y + FONT_LINE_H;
 }
