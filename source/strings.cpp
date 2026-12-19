@@ -1,0 +1,145 @@
+#include "strings.h"
+
+const char* const SZ[S_COUNT][LNG_COUNT] = {
+    /* S_TITLE */            { "插件管理器", "Plugin Manager", "Менеджер плагинов" },
+
+    /* S_TAB_INSTALLED */    { "已装插件", "Installed", "Установлено" },
+    /* S_TAB_RECOMMEND */    { "推荐", "Recommended", "Рекомендации" },
+    /* S_TAB_CRASH */        { "崩溃分析", "Crash analysis", "Анализ сбоев" },
+    /* S_TAB_ABOUT */        { "关于", "About", "О программе" },
+
+    /* S_ENABLED */          { "已启用", "enabled", "включён" },
+    /* S_DISABLED */         { "已停用", "disabled", "отключён" },
+    /* S_UNKNOWN */          { "未知", "unknown", "неизвестно" },
+
+    /* S_LATEST */           { "最新", "latest", "последняя" },
+    /* S_INSTALLED_ON */     { "文件日期", "file date", "дата файла" },
+    /* S_OUTDATED */         { "可能过期", "may be outdated", "возможно устарел" },
+    /* S_MATCH_DB */         { "与数据库一致", "matches database", "совпадает с базой" },
+    /* S_NOT_IN_DB */        { "不在数据库", "not in database", "нет в базе" },
+
+    /* S_INSTALLED_TAG */    { "已安装", "installed", "установлен" },
+    /* S_NOT_INSTALLED_TAG */{ "未安装", "not installed", "не установлен" },
+
+    /* S_HINT_KEYS */        { "← → 切换页   Y 语言   A 详情   B 返回   + 退出",
+                               "Left/Right tab   Y language   A details   B back   + exit",
+                               "Влево/вправо вкладка   Y язык   A подробнее   B назад   + выход" },
+    /* S_NO_DATA */          { "没有数据", "no data", "нет данных" },
+    /* S_DETAIL */           { "详情", "Details", "Подробнее" },
+    /* S_BACK */             { "返回", "back", "назад" },
+
+    /* S_FW */               { "系统", "System", "Система" },
+    /* S_DB_DATE */          { "数据库", "Database", "База" },
+    /* S_COUNT_MODS */       { "个模块", "modules", "модулей" },
+    /* S_COUNT_OVL */        { "个 overlay", "overlays", "оверлеев" },
+    /* S_COUNT_NRO */        { "个工具", "tools", "утилит" },
+
+    /* S_CRASH_FOUND */      { "找到崩溃报告", "crash reports found", "найдено отчётов о сбоях" },
+    /* S_CRASH_NONE */       { "没有找到崩溃报告（atmosphere/fatal_errors 为空）",
+                               "no crash reports found (atmosphere/fatal_errors is empty)",
+                               "отчётов нет (папка atmosphere/fatal_errors пуста)" },
+    /* S_CRASH_ADVICE */     { "排查建议", "Suggested action", "Что делать" },
+    /* S_CRASH_SAVED */      { "已导出到", "exported to", "сохранено в" },
+    /* S_CRASH_SAVE_FAIL */  { "导出失败（检查 SD 卡）", "export failed (check SD)", "не удалось сохранить (проверьте SD)" },
+    /* S_CRASH_SEARCH */     { "拷到电脑后按此链接搜索", "search this link on a PC",
+                               "откройте эту ссылку на ПК" },
+    /* S_CRASH_RAWTEXT */    { "报告内可读信息", "readable text from report", "читаемый текст отчёта" },
+
+    /* S_ADV_SYSMOD */       { "系统模块进程崩溃：优先怀疑最近新装或升级过的 sysmodule 与本机固件不兼容。用 ovlSysmodules 逐个停用排查，或把 atmosphere/contents 下可疑模块改名加 .off。",
+                               "A system module crashed: most likely a recently installed or updated sysmodule is incompatible with this firmware. Disable them one by one with ovlSysmodules, or rename the suspect folder under atmosphere/contents.",
+                               "Сбой системного модуля: вероятно, недавно установленный sysmodule несовместим с прошивкой. Отключайте по одному через ovlSysmodules." },
+    /* S_ADV_ABORT */        { "std::abort (0xFFE) 表示某个模块主动中止自身。常见原因是版本不匹配、缺少依赖文件（如 toolbox.json / flags），或模块只支持更低固件版本。",
+                               "std::abort (0xFFE) means a module aborted itself: version mismatch, missing dependency files, or a module built for older firmware.",
+                               "std::abort (0xFFE): модуль сам прервал работу — несовместимость версии, отсутствие файлов или старая прошивка." },
+    /* S_ADV_DATAABORT */    { "Data Abort 多为内存越界访问：常见于过期金手指、超频插件读到非法地址，或旧版 overlay 未适配新固件。",
+                               "Data Abort usually means an invalid memory access: outdated cheats, overclock plugins, or old overlays on new firmware.",
+                               "Data Abort — недопустимый доступ к памяти: устаревшие читы, оверклок или старые overlay." },
+    /* S_ADV_SAFE */         { "安全做法：把 atmosphere/contents 下所有模块移到 contents_disabled，确认能进系统，再一组一组放回，定位到坏的那一组。",
+                               "Safe routine: move all folders in atmosphere/contents to contents_disabled, confirm the system boots, then add them back group by group.",
+                               "Безопасный путь: перенесите все папки из atmosphere/contents в contents_disabled, проверьте загрузку, затем возвращайте по одной." },
+
+    /* S_ABOUT_TEXT */       { "插件管理器 v1.0\n\n用途：查看已装的 sysmodule / overlay / 工具，对照内置数据库判断版本与发布日期，给出针对当前固件的推荐，并解析崩溃报告给出排查方向。\n\n数据来源：内置数据库（离线），随时可在 电脑 上对照官方仓库更新。\n\n语言：中文 / English / Русский，按 Y 切换。\n\n作者：为你的 Switch 定制开发",
+                               "Plugin Manager v1.0\n\nWhat it does: lists installed sysmodules / overlays / tools, compares them with a built-in database, recommends plugins for your firmware, and explains crash reports.\n\nData: fully offline built-in database.\n\nLanguages: Chinese / English / Russian, press Y.\n\nBuilt for your Switch.",
+                               "Менеджер плагинов v1.0\n\nПоказывает установленные sysmodule / overlay / утилиты, сравнивает с встроенной базой, рекомендует плагины и разбирает отчёты о сбоях.\n\nБаза работает офлайн.\n\nЯзыки: 中文 / English / Русский, клавиша Y." },
+};
+
+const DbEntry kDb[] = {
+    { "420000000000000B", "sys-patch", "1.6.3.0", "2026-10-19",
+      "https://github.com/Impeeza/sys-patch",
+      { "签名补丁核心模块，替代旧的签名补丁包。游戏提示无法启动时先查它。",
+        "Signature patch sysmodule, replaces old sigpatch packs. Check this first if games refuse to start.",
+        "Модуль подписи (sigpatch). Проверяйте первым, если игры не запускаются." },
+      KIND_SYSMOD, 1 },
+
+    { "420000000007E51A", "nx-ovlloader", "2.0.4", "2026-11-28",
+      "https://github.com/ppkantorski/nx-ovlloader",
+      { "overlay 加载器，Tesla / Ultrahand 菜单的底座。没有它按组合键唤不出菜单。",
+        "Overlay loader: the base for Tesla / Ultrahand menus. Without it the hotkey does nothing.",
+        "Загрузчик overlay — основа меню Tesla / Ultrahand. Без него горячая клавиша не работает." },
+      KIND_SYSMOD, 1 },
+
+    { "", "Ultrahand Overlay", "2.6.5", "2026-12-06",
+      "https://github.com/ppkantorski/Ultrahand-Overlay",
+      { "游戏内悬浮菜单本体（ovlmenu.ovl），可管理所有 overlay、改系统设置。",
+        "The in-game overlay menu itself (ovlmenu.ovl): manages all overlays and system settings.",
+        "Само меню в игре (ovlmenu.ovl): управляет оверлеями и настройками." },
+      KIND_OVERLAY, 1 },
+
+    { "00FF0000636C6BFF", "sys-clk", "2.0.2", "2026-11-29",
+      "https://github.com/retronx-team/sys-clk",
+      { "超频模块，分底座/手持设 CPU、GPU、内存频率。必须有它 sys-clk 菜单才有效。",
+        "Overclocking sysmodule for CPU/GPU/RAM in docked and handheld. Required for the sys-clk overlay.",
+        "Разгон CPU/GPU/RAM для дока и портатива. Нужен для меню sys-clk." },
+      KIND_SYSMOD, 0 },
+
+    { "010000000000bd00", "MissionControl", "0.16.2", "2026-12-11",
+      "https://github.com/ndeadly/MissionControl",
+      { "让 PS4/PS5、Xbox、DS4 等蓝牙手柄直连 Switch。手柄配对异常多半是它。",
+        "Connect PS4/PS5, Xbox and other Bluetooth controllers natively. Most pairing issues come from here.",
+        "Подключение PS4/PS5, Xbox и других Bluetooth-геймпадов. Частая причина проблем с подключением." },
+      KIND_SYSMOD, 0 },
+
+    { "", "Status Monitor Overlay", "1.4.1", "2026-05-19",
+      "https://github.com/masagrator/Status-Monitor-Overlay",
+      { "实时显示 CPU/GPU/内存频率、温度、功耗、FPS。超频必备仪表盘。",
+        "Live CPU/GPU/RAM clocks, temperature, power draw and FPS. Essential with overclocking.",
+        "Частоты, температура, потребление и FPS в реальном времени." },
+      KIND_OVERLAY, 1 },
+
+    { "", "ReverseNX-RT", "2.2.1", "2025-11-15",
+      "https://github.com/masagrator/ReverseNX-RT",
+      { "掌机模式强制按底座模式运行，画质和分辨率更高，通常要配合超频。",
+        "Force docked-mode rendering in handheld for higher resolution. Usually paired with overclocking.",
+        "Принудительный режим дока в портативе: выше разрешение, обычно с разгоном." },
+      KIND_OVERLAY, 0 },
+
+    { "", "sys-con", "0.6.5", "2024-11-06",
+      "https://github.com/cathery/sys-con",
+      { "USB / 蓝牙第三方手柄支持，和 MissionControl 功能重叠，二选一。",
+        "USB/Bluetooth third-party controller support. Overlaps with MissionControl - pick one.",
+        "Поддержка сторонних геймпадов по USB/Bluetooth. Пересекается с MissionControl." },
+      KIND_SYSMOD, 0 },
+
+    { "420000000000000E", "sys-ftpd (sysmodule)", "1.x", "2026-09-22",
+      "https://github.com/mtheall/ftpd",
+      { "开机即启的 FTP 服务端，可以不拔卡传文件。只跑一个 ftpd 更稳。",
+        "FTP server running from boot, transfer files without removing the SD. Prefer one ftpd only.",
+        "FTP-сервер с загрузки: файлы без извлечения SD. Лучше держать только один." },
+      KIND_SYSMOD, 0 },
+
+    { "6900000000000420", "fs-patch", "", "",
+      "",
+      { "另一套 FS 签名补丁实现，与 sys-patch 功能重叠，同时开启容易互相干扰。",
+        "Alternative FS signature patch, overlaps with sys-patch; enabling both can conflict.",
+        "Альтернативный патч подписи FS, конфликтует с sys-patch." },
+      KIND_SYSMOD, 0 },
+
+    { "", "ftpd (homebrew)", "3.2.1", "2024-11-17",
+      "https://github.com/mtheall/ftpd",
+      { "按需启动的 FTP 工具（.nro），比常驻模块更省电、更好排查。",
+        "On-demand FTP tool (.nro). Lighter and easier to debug than a resident sysmodule.",
+        "FTP-утилита по запросу (.nro). Легче, чем постоянный модуль." },
+      KIND_TOOL, 0 },
+};
+
+const int kDbCount = (int)(sizeof(kDb) / sizeof(kDb[0]));

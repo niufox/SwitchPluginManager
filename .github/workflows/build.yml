@@ -1,0 +1,32 @@
+name: build-nro
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: devkitpro/devkita64:latest
+      options: --user root
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          echo "DEVKITPRO=$DEVKITPRO"
+          ${DEVKITPRO}/devkitA64/bin/aarch64-none-elf-gcc --version | head -1
+
+      - name: Build
+        run: |
+          make -j"$(nproc)"
+
+      - name: Upload nro
+        uses: actions/upload-artifact@v4
+        with:
+          name: PluginManager-nro
+          path: PluginManager.nro
+          if-no-files-found: error
