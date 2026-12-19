@@ -17,6 +17,7 @@
 #include "font.h"
 #include "strings.h"
 #include "net.h"
+#include "ftp.h"
 
 #if __has_include(<switch/display/framebuffer.h>)
 #include <switch/display/framebuffer.h>
@@ -338,8 +339,9 @@ static std::vector<int> g_rec;
 static std::vector<std::string> g_crash;
 
 static int  g_tab = 0;
-static int  g_sel[4] = { 0, 0, 0, 0 };
-static int  g_scroll[4] = { 0, 0, 0, 0 };
+static std::string g_launchNext;
+static int  g_sel[5] = { 0, 0, 0, 0, 0 };
+static int  g_scroll[5] = { 0, 0, 0, 0, 0 };
 static bool g_detail = false;
 static bool g_detailCrash = false;
 static int  g_detailIdx = 0;
@@ -582,10 +584,10 @@ static void drawHeader()
 static void drawSidebar()
 {
     int y0 = HEAD_H + 16;
-    const int ids[4] = { S_T_INST, S_T_REC, S_T_CRASH, S_T_ABOUT };
-    const char* icons[4] = { "1", "2", "3", "i" };
+    const int ids[5] = { S_T_INST, S_T_REC, S_T_TRANS, S_T_CRASH, S_T_ABOUT };
+    const char* icons[5] = { "1", "2", "<", "3", "i" };
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         int y = y0 + i * 68;
         bool act = (g_tab == i);
         if (act) {
@@ -596,8 +598,9 @@ static void drawSidebar()
         drawText(48, y + 21, icons[i], act ? C_RGB(10, 14, 20) : C_DIM, 1);
         drawText(82, y + 20, L(ids[i]), act ? C_TEXT : C_DIM, 1);
 
-        if (i != 3) {
-            int n = (i == 0) ? (int)g_inst.size() : (i == 1) ? (int)g_rec.size() : (int)g_crash.size();
+        if (i != 4) {
+            int n = (i == 0) ? (int)g_inst.size() : (i == 1) ? (int)g_rec.size()
+                  : (i == 3) ? (int)g_crash.size() : (ftpRunning() ? 1 : 0);
             char cb[16];
             snprintf(cb, sizeof(cb), "%d", n);
             int bw = textW(cb, 1) + 18;
@@ -799,16 +802,16 @@ static void drawCrashList()
     }
     int vis = visibleRows(h);
     int total = (int)g_crash.size();
-    if (g_sel[2] >= total) g_sel[2] = total - 1;
-    if (g_sel[2] < 0) g_sel[2] = 0;
-    if (g_sel[2] < g_scroll[2]) g_scroll[2] = g_sel[2];
-    if (g_sel[2] >= g_scroll[2] + vis) g_scroll[2] = g_sel[2] - vis + 1;
+    if (g_sel[3] >= total) g_sel[3] = total - 1;
+    if (g_sel[3] < 0) g_sel[3] = 0;
+    if (g_sel[3] < g_scroll[3]) g_scroll[3] = g_sel[3];
+    if (g_sel[3] >= g_scroll[3] + vis) g_scroll[3] = g_sel[3] - vis + 1;
 
     for (int r = 0; r < vis && g_scroll[2] + r < total; r++) {
-        int i = g_scroll[2] + r;
+        int i = g_scroll[3] + r;
         const std::string& p = g_crash[i];
         int ry = y + r * (ROW_H + ROW_GAP);
-        bool sel = (i == g_sel[2]);
+        bool sel = (i == g_sel[3]);
         drawRowBg(x, ry, w, sel);
 
         std::string fn = p;
@@ -829,8 +832,74 @@ static void drawCrashList()
         }
         drawText(x + 90, ry + 44, sub.c_str(), C_DIM, 1);
     }
-    drawScrollbar(x + w - 8, y, h, total, vis, g_scroll[2]);
+    drawScrollbar(x + w - 8, y, h, total, vis, g_scroll[3]);
 }
+
+// ------------------------------------------------------------------ 页：传输
+static void drawCard(int x, int y, int w, int h, bool accent)
+{
+    roundRect(x, y, w, h, 16, C_PANEL);
+    roundRectOutline(x, y, w, h, 16, accent ? C_ACCENT : C_LINE, accent ? 2 : 1);
+}
+
+static void drawTransport()
+{
+    int x, y, w, h;
+    listArea(x, y, w, h);
+
+    int cardH = 150;
+    int gap = 14;
+
+    // ---- 卡 1：FTP
+    int c1 = y;
+    bool on = ftpRunning();
+    drawCard(x, c1, w, cardH, on);
+    drawText(x + 24, c1 + 18, L(S_FTP_TITLE), C_TEXT, 2);
+
+    const char* st = on ? L(S_FTP_ON) : L(S_FTP_OFF);
+    uint32_t stc = on ? C_OK : C_DIM;
+    int sw = textW(st, 1) + 24;
+    roundRect(x + w - sw - 24, c1 + 20, sw, 26, 13, C_PANEL2);
+    roundRectOutline(x + w - sw - 24, c1 + 20, sw, 26, 13, stc, 1);
+    drawText(x + w - sw - 12, c1 + 24, st, stc, 1);
+
+    std::string ip = on ? ftpLocalIp() : "0.0.0.0";
+    std::string addr = "ftp://" + ip + ":5000";
+    drawText(x + 24, c1 + 58, addr.c_str(), on ? C_ACCENT : C_DIM, 2);
+
+    // 操作提示
+    const char* act = on ? L(S_STOP) : L(S_LAUNCH);
+    int aw = textW("A", 1) + 16;
+    roundRect(x + 24, c1 + 104, aw, 24, 8, C_PANEL2);
+    drawText(x + 32, c1 + 108, "A", C_ACCENT, 1);
+    drawText(x + 24 + aw + 8, c1 + 108, act, C_TEXT, 1);
+    if (on) drawText(x + 150, c1 + 108, ftpLastEvent().c_str(), C_DIM, 1);
+    else drawWrapped(x + 150, c1 + 104, w - 190, L(S_FTP_HINT), C_DIM, 1);
+
+    // ---- 卡 2：DBI MTP
+    int c2 = c1 + cardH + gap;
+    drawCard(x, c2, w, cardH, false);
+    drawText(x + 24, c2 + 18, L(S_MTP_TITLE), C_TEXT, 2);
+
+    bool hasDbi = fileExists(std::string(ROOT) + "/switch/DBI.nro");
+    int xw = textW("X", 1) + 16;
+    roundRect(x + 24, c2 + 104, xw, 24, 8, C_PANEL2);
+    drawText(x + 32, c2 + 108, "X", C_ACCENT, 1);
+    drawText(x + 24 + xw + 8, c2 + 108, hasDbi ? L(S_LAUNCH) : L(S_MTP_NOFILE),
+             hasDbi ? C_TEXT : C_WARN, 1);
+    drawWrapped(x + 150, c2 + 62, w - 190, L(S_MTP_HINT), C_DIM, 1);
+
+    // ---- 卡 3：hekate UMS
+    int c3 = c2 + cardH + gap;
+    if (c3 + 120 <= y + h) {
+        drawCard(x, c3, w, 120, false);
+        drawText(x + 24, c3 + 18, L(S_UMS_TITLE), C_TEXT, 2);
+        drawWrapped(x + 24, c3 + 60, w - 48, L(S_UMS_HINT), C_DIM, 1);
+    }
+}
+
+static void toggleFtp();
+static void launchDbi();
 
 // ------------------------------------------------------------------ 页：关于
 static void drawAbout()
@@ -950,7 +1019,7 @@ static void drawItemDetail(const Item& it)
 
 static void drawCrashDetail()
 {
-    int idx = g_sel[2];
+    int idx = g_sel[3];
     if (idx < 0 || idx >= (int)g_crash.size()) { g_detail = false; return; }
 
     std::string tid, advice, raws;
@@ -1003,7 +1072,8 @@ static void renderFrame()
 
     if (g_tab == 0) drawInstalled();
     else if (g_tab == 1) drawRecommend();
-    else if (g_tab == 2) drawCrashList();
+    else if (g_tab == 2) drawTransport();
+    else if (g_tab == 3) drawCrashList();
     else drawAbout();
 
     drawFooter();
@@ -1036,7 +1106,7 @@ static void saveLinks()
 static void exportCrash()
 {
     if (g_crash.empty()) { toast(L(S_CRASH_EMPTY)); return; }
-    int idx = g_sel[2];
+    int idx = g_sel[3];
     if (idx < 0 || idx >= (int)g_crash.size()) return;
 
     std::string tid, advice, raws;
@@ -1055,11 +1125,30 @@ static void exportCrash()
     toast(L(S_EXPORTED));
 }
 
+static void toggleFtp()
+{
+    if (ftpRunning()) {
+        ftpStop();
+        toast(L(S_FTP_OFF));
+        return;
+    }
+    if (!netInit()) { toast(L(S_NETFAIL)); return; }
+    if (ftpStart()) toast(L(S_FTP_ON));
+    else toast(L(S_NETFAIL));
+}
+
+static void launchDbi()
+{
+    std::string p = std::string(ROOT) + "/switch/DBI.nro";
+    if (!fileExists(p)) { toast(L(S_MTP_NOFILE)); return; }
+    g_launchNext = p;
+}
+
 static void moveSel(int delta)
 {
     int total = (g_tab == 0) ? (int)g_inst.size()
               : (g_tab == 1) ? (int)g_rec.size()
-              : (g_tab == 2) ? (int)g_crash.size() : 0;
+              : (g_tab == 3) ? (int)g_crash.size() : 0;
     if (total <= 0) return;
     int& s = g_sel[g_tab];
     s += delta;
@@ -1075,11 +1164,11 @@ static void activate()
     } else if (g_tab == 1) {
         saveLinks();
     } else if (g_tab == 2) {
+        toggleFtp();
+    } else if (g_tab == 3) {
         if (g_crash.empty()) { toast(L(S_CRASH_EMPTY)); return; }
         g_detail = true;
         g_detailCrash = true;
-    } else {
-        checkUpdates();
     }
 }
 
@@ -1097,7 +1186,7 @@ static void handleTouch()
         if (g_detail) { g_detail = false; prevDown = down; return; }
 
         if (tx < SIDE_W) {
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < 5; i++) {
                 int y = HEAD_H + 16 + i * 68;
                 if (ty >= y && ty <= y + 58) { g_tab = i; break; }
             }
@@ -1115,8 +1204,10 @@ static void handleTouch()
                         int idx = g_scroll[1] + row;
                         if (idx < (int)g_rec.size()) { g_sel[1] = idx; saveLinks(); }
                     } else if (g_tab == 2) {
-                        int idx = g_scroll[2] + row;
-                        if (idx < (int)g_crash.size()) { g_sel[2] = idx; g_detail = true; g_detailCrash = true; }
+                        toggleFtp();
+                    } else if (g_tab == 3) {
+                        int idx = g_scroll[3] + row;
+                        if (idx < (int)g_crash.size()) { g_sel[3] = idx; g_detail = true; g_detailCrash = true; }
                     }
                 }
             }
@@ -1166,15 +1257,16 @@ int main(int argc, char** argv)
         } else {
             if (dn & HidNpadButton_Plus) break;
 
-            if (dn & (HidNpadButton_Right | HidNpadButton_R)) { g_tab = (g_tab + 1) % 4; holdDir = 0; }
-            if (dn & (HidNpadButton_Left | HidNpadButton_L)) { g_tab = (g_tab + 3) % 4; holdDir = 0; }
+            if (dn & (HidNpadButton_Right | HidNpadButton_R)) { g_tab = (g_tab + 1) % 5; holdDir = 0; }
+            if (dn & (HidNpadButton_Left | HidNpadButton_L)) { g_tab = (g_tab + 3) % 5; holdDir = 0; }
 
             if (dn & (HidNpadButton_Up | HidNpadButton_StickLUp)) { moveSel(-1); holdDir = -1; holdCnt = 0; }
             if (dn & (HidNpadButton_Down | HidNpadButton_StickLDown)) { moveSel(1); holdDir = 1; holdCnt = 0; }
 
             if (dn & HidNpadButton_A) activate();
             if (dn & HidNpadButton_X) {
-                if (g_tab == 2) exportCrash();
+                if (g_tab == 3) exportCrash();
+                else if (g_tab == 2) launchDbi();
                 else checkUpdates();
             }
             if (dn & HidNpadButton_Y) g_lang = (g_lang + 1) % LNG_COUNT;
@@ -1192,6 +1284,8 @@ int main(int argc, char** argv)
 
         handleTouch();
 
+        if (!g_launchNext.empty()) break;
+
         u32 stride = 0;
         void* base = framebufferBegin(&g_fb, &stride);
         g_buf = (uint8_t*)base;
@@ -1202,7 +1296,12 @@ int main(int argc, char** argv)
         svcSleepThread(16666666L);
     }
 
+    ftpStop();
     netExit();
     framebufferClose(&g_fb);
+
+    if (!g_launchNext.empty()) {
+        envSetNextLoad(g_launchNext.c_str(), g_launchNext.c_str());
+    }
     return 0;
 }
