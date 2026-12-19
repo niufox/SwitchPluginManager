@@ -238,13 +238,6 @@ static int drawWrapped(int x, int y, int maxw, const char* s, uint32_t color, in
     return cy;
 }
 
-static void drawPill(int x, int y, const char* text, uint32_t fg, uint32_t bg)
-{
-    int w = textW(text, 1) + 20;
-    roundRect(x, y, w, 26, 13, bg);
-    drawText(x + 10, y + 4, text, fg, 1);
-}
-
 static void drawKeyHint(int rightX, int y, const char* key, const char* label)
 {
     int kw = textW(key, 1) + 16;
@@ -985,7 +978,7 @@ static void drawCrashDetail()
 
     drawText(x + 32, cy, L(S_ADVICE), C_ACCENT, 1);
     cy += 28;
-    cy = drawWrapped(x + 32, cy, pw - 64, advice, C_TEXT, 1) + 14;
+    cy = drawWrapped(x + 32, cy, pw - 64, advice.c_str(), C_TEXT, 1) + 14;
 
     fillRect(x + 32, cy, pw - 64, 1, C_LINE);
     cy += 16;

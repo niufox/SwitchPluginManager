@@ -26,6 +26,7 @@ LDFLAGS  = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $
 
 # 关键：base_rules 的编译规则只用 $(CFLAGS)，不读 INCLUDE，所以头文件路径必须进 CFLAGS
 DKP_INCLUDES := -I$(DEVKITPRO)/libnx/include \
+                -I$(DEVKITPRO)/portlibs/switch/include \
                 $(foreach d,$(SOURCES),-I$(CURDIR)/$(d)) \
                 $(foreach d,$(INCLUDES),-I$(CURDIR)/$(d))
 CFLAGS   += $(DKP_INCLUDES)
