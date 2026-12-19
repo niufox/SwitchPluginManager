@@ -17,7 +17,6 @@
 #include "font.h"
 #include "strings.h"
 #include "net.h"
-#include "ftp.h"
 
 #if __has_include(<switch/display/framebuffer.h>)
 #include <switch/display/framebuffer.h>
@@ -598,9 +597,8 @@ static void drawSidebar()
         drawText(48, y + 21, icons[i], act ? C_RGB(10, 14, 20) : C_DIM, 1);
         drawText(82, y + 20, L(ids[i]), act ? C_TEXT : C_DIM, 1);
 
-        if (i != 4) {
-            int n = (i == 0) ? (int)g_inst.size() : (i == 1) ? (int)g_rec.size()
-                  : (i == 3) ? (int)g_crash.size() : (ftpRunning() ? 1 : 0);
+        if (i != 4 && i != 2) {
+            int n = (i == 0) ? (int)g_inst.size() : (i == 1) ? (int)g_rec.size() : (int)g_crash.size();
             char cb[16];
             snprintf(cb, sizeof(cb), "%d", n);
             int bw = textW(cb, 1) + 18;
@@ -835,73 +833,80 @@ static void drawCrashList()
     drawScrollbar(x + w - 8, y, h, total, vis, g_scroll[3]);
 }
 
-// ------------------------------------------------------------------ 页：传输
+// ------------------------------------------------------------------ 页：引导 hekate
 static void drawCard(int x, int y, int w, int h, bool accent)
 {
     roundRect(x, y, w, h, 16, C_PANEL);
     roundRectOutline(x, y, w, h, 16, accent ? C_ACCENT : C_LINE, accent ? 2 : 1);
 }
 
-static void drawTransport()
+static void drawReboot()
 {
     int x, y, w, h;
     listArea(x, y, w, h);
 
-    int cardH = 150;
-    int gap = 14;
+    int cardH = 156;
+    int gap = 16;
 
-    // ---- 卡 1：FTP
+    // 卡 1：重启到 hekate
+    std::string dst = std::string(ROOT) + "/atmosphere/reboot_payload.bin";
+    bool ready = fileExists(dst);
     int c1 = y;
-    bool on = ftpRunning();
-    drawCard(x, c1, w, cardH, on);
-    drawText(x + 24, c1 + 18, L(S_FTP_TITLE), C_TEXT, 2);
+    drawCard(x, c1, w, cardH, ready);
+    drawText(x + 24, c1 + 18, L(S_RB_TITLE), C_TEXT, 2);
 
-    const char* st = on ? L(S_FTP_ON) : L(S_FTP_OFF);
-    uint32_t stc = on ? C_OK : C_DIM;
+    const char* st = ready ? L(S_RB_OK) : L(S_RB_MISS);
+    uint32_t stc = ready ? C_OK : C_WARN;
     int sw = textW(st, 1) + 24;
     roundRect(x + w - sw - 24, c1 + 20, sw, 26, 13, C_PANEL2);
     roundRectOutline(x + w - sw - 24, c1 + 20, sw, 26, 13, stc, 1);
     drawText(x + w - sw - 12, c1 + 24, st, stc, 1);
 
-    std::string ip = on ? ftpLocalIp() : "0.0.0.0";
-    std::string addr = "ftp://" + ip + ":5000";
-    drawText(x + 24, c1 + 58, addr.c_str(), on ? C_ACCENT : C_DIM, 2);
+    drawText(x + 24, c1 + 56, "atmosphere/reboot_payload.bin", C_ACCENT, 2);
 
-    // 操作提示
-    const char* act = on ? L(S_STOP) : L(S_LAUNCH);
+    if (ready) {
+        struct stat sb;
+        char b[160];
+        long sz = 0;
+        if (stat(dst.c_str(), &sb) == 0) sz = (long)sb.st_size;
+        snprintf(b, sizeof(b), "%ld KB   %s", sz / 1024, fmtDate(fileMTime(dst)).c_str());
+        drawText(x + 24, c1 + 96, b, C_DIM, 1);
+        drawWrapped(x + 24, c1 + 122, w - 200, L(S_RB_HINT), C_DIM, 1);
+    } else {
+        drawWrapped(x + 24, c1 + 96, w - 200, L(S_RB_MISS), C_WARN, 1);
+    }
+
     int aw = textW("A", 1) + 16;
-    roundRect(x + 24, c1 + 104, aw, 24, 8, C_PANEL2);
-    drawText(x + 32, c1 + 108, "A", C_ACCENT, 1);
-    drawText(x + 24 + aw + 8, c1 + 108, act, C_TEXT, 1);
-    if (on) drawText(x + 150, c1 + 108, ftpLastEvent().c_str(), C_DIM, 1);
-    else drawWrapped(x + 150, c1 + 104, w - 190, L(S_FTP_HINT), C_DIM, 1);
+    roundRect(x + w - 148, c1 + 110, aw, 26, 8, C_PANEL2);
+    drawText(x + w - 140, c1 + 114, "A", C_ACCENT, 1);
+    drawText(x + w - 148 + aw + 8, c1 + 114, L(S_LAUNCH), C_TEXT, 1);
 
-    // ---- 卡 2：DBI MTP
+    // 卡 2：U 盘模式说明
     int c2 = c1 + cardH + gap;
-    drawCard(x, c2, w, cardH, false);
-    drawText(x + 24, c2 + 18, L(S_MTP_TITLE), C_TEXT, 2);
+    if (c2 + 150 <= y + h) {
+        drawCard(x, c2, w, 150, false);
+        drawText(x + 24, c2 + 18, L(S_UMS_TITLE), C_TEXT, 2);
+        drawWrapped(x + 24, c2 + 60, w - 48, L(S_UMS_HINT), C_TEXT, 1);
+    }
 
-    bool hasDbi = fileExists(std::string(ROOT) + "/switch/DBI.nro");
-    int xw = textW("X", 1) + 16;
-    roundRect(x + 24, c2 + 104, xw, 24, 8, C_PANEL2);
-    drawText(x + 32, c2 + 108, "X", C_ACCENT, 1);
-    drawText(x + 24 + xw + 8, c2 + 108, hasDbi ? L(S_LAUNCH) : L(S_MTP_NOFILE),
-             hasDbi ? C_TEXT : C_WARN, 1);
-    drawWrapped(x + 150, c2 + 62, w - 190, L(S_MTP_HINT), C_DIM, 1);
-
-    // ---- 卡 3：hekate UMS
-    int c3 = c2 + cardH + gap;
-    if (c3 + 120 <= y + h) {
-        drawCard(x, c3, w, 120, false);
-        drawText(x + 24, c3 + 18, L(S_UMS_TITLE), C_TEXT, 2);
-        drawWrapped(x + 24, c3 + 60, w - 48, L(S_UMS_HINT), C_DIM, 1);
+    // 卡 3：当前 payload 候选
+    int c3 = c2 + 150 + gap;
+    if (c3 + 96 <= y + h) {
+        drawCard(x, c3, w, 96, false);
+        drawText(x + 24, c3 + 16, L(S_RB_SRC), C_DIM, 1);
+        std::string cand;
+        const char* names[4] = { "hekate_ctcaer_6.5.6.bin", "payload.bin", "bootloader/payloads/hekate.bin", "boot.dat" };
+        for (int i = 0; i < 4 && cand.empty(); i++) {
+            std::string q = std::string(ROOT) + "/" + names[i];
+            if (fileExists(q)) cand = names[i];
+        }
+        drawText(x + 24, c3 + 46, cand.empty() ? "-" : cand.c_str(), cand.empty() ? C_BAD : C_ACCENT, 1);
     }
 }
 
-static void toggleFtp();
-static void launchDbi();
+static void preparePayload(bool doReboot);
 
-// ------------------------------------------------------------------ 页：关于
+// ------------------------------------------------------------------ 页：关于// ------------------------------------------------------------------ 页：关于
 static void drawAbout()
 {
     int x, y, w, h;
@@ -1072,7 +1077,7 @@ static void renderFrame()
 
     if (g_tab == 0) drawInstalled();
     else if (g_tab == 1) drawRecommend();
-    else if (g_tab == 2) drawTransport();
+    else if (g_tab == 2) drawReboot();
     else if (g_tab == 3) drawCrashList();
     else drawAbout();
 
@@ -1125,23 +1130,54 @@ static void exportCrash()
     toast(L(S_EXPORTED));
 }
 
-static void toggleFtp()
+static bool copyFile(const std::string& from, const std::string& to)
 {
-    if (ftpRunning()) {
-        ftpStop();
-        toast(L(S_FTP_OFF));
-        return;
+    FILE* fi = fopen(from.c_str(), "rb");
+    if (!fi) return false;
+    FILE* fo = fopen(to.c_str(), "wb");
+    if (!fo) { fclose(fi); return false; }
+    char buf[16384];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buf, 1, sizeof(buf), fi)) > 0) {
+        if (fwrite(buf, 1, n, fo) != n) { ok = false; break; }
     }
-    if (!netInit()) { toast(L(S_NETFAIL)); return; }
-    if (ftpStart()) toast(L(S_FTP_ON));
-    else toast(L(S_NETFAIL));
+    fclose(fi);
+    fclose(fo);
+    return ok;
 }
 
-static void launchDbi()
+static void preparePayload(bool doReboot)
 {
-    std::string p = std::string(ROOT) + "/switch/DBI.nro";
-    if (!fileExists(p)) { toast(L(S_MTP_NOFILE)); return; }
-    g_launchNext = p;
+    std::string dst = std::string(ROOT) + "/atmosphere/reboot_payload.bin";
+
+    if (!fileExists(dst)) {
+        const char* names[5] = { "hekate_ctcaer_6.5.6.bin", "hekate.bin", "payload.bin",
+                                 "bootloader/payloads/hekate.bin", "payloads/hekate.bin" };
+        std::string src;
+        for (int i = 0; i < 5 && src.empty(); i++) {
+            std::string q = std::string(ROOT) + "/" + names[i];
+            if (fileExists(q)) src = q;
+        }
+        if (src.empty()) {
+            // 根目录扫 hekate*.bin
+            std::vector<std::string> fl = listDir(std::string(ROOT) + "/");
+            for (size_t i = 0; i < fl.size(); i++) {
+                const std::string& f = fl[i];
+                if (f.size() > 7 && f.compare(0, 6, "hekate") == 0 && f.substr(f.size() - 4) == ".bin") {
+                    src = std::string(ROOT) + "/" + f;
+                    break;
+                }
+            }
+        }
+        if (src.empty()) { toast(L(S_RB_MISS)); return; }
+        if (!copyFile(src, dst)) { toast(L(S_EXPORT_FAIL)); return; }
+    }
+
+    if (!doReboot) { toast(L(S_RB_OK)); return; }
+
+    if (R_FAILED(bpcInitialize())) { toast(L(S_EXPORT_FAIL)); return; }
+    bpcRebootSystem();
 }
 
 static void moveSel(int delta)
@@ -1164,7 +1200,7 @@ static void activate()
     } else if (g_tab == 1) {
         saveLinks();
     } else if (g_tab == 2) {
-        toggleFtp();
+        preparePayload(true);
     } else if (g_tab == 3) {
         if (g_crash.empty()) { toast(L(S_CRASH_EMPTY)); return; }
         g_detail = true;
@@ -1204,7 +1240,7 @@ static void handleTouch()
                         int idx = g_scroll[1] + row;
                         if (idx < (int)g_rec.size()) { g_sel[1] = idx; saveLinks(); }
                     } else if (g_tab == 2) {
-                        toggleFtp();
+                        preparePayload(true);
                     } else if (g_tab == 3) {
                         int idx = g_scroll[3] + row;
                         if (idx < (int)g_crash.size()) { g_sel[3] = idx; g_detail = true; g_detailCrash = true; }
@@ -1266,7 +1302,7 @@ int main(int argc, char** argv)
             if (dn & HidNpadButton_A) activate();
             if (dn & HidNpadButton_X) {
                 if (g_tab == 3) exportCrash();
-                else if (g_tab == 2) launchDbi();
+                else if (g_tab == 2) preparePayload(false);
                 else checkUpdates();
             }
             if (dn & HidNpadButton_Y) g_lang = (g_lang + 1) % LNG_COUNT;
@@ -1296,7 +1332,6 @@ int main(int argc, char** argv)
         svcSleepThread(16666666L);
     }
 
-    ftpStop();
     netExit();
     framebufferClose(&g_fb);
 

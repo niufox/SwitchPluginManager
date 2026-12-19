@@ -183,7 +183,7 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
                          "Сенсор: нажимайте на панель и строки" },
     /* S_SCANNING */   { "正在扫描 SD 卡…", "Scanning SD card…", "Сканирование SD…" },
 
-    /* S_T_TRANS */    { "传输", "Transfer", "Передача" },
+    /* S_T_TRANS */    { "引导", "Boot", "Загрузка" },
     /* S_FTP_TITLE */  { "内置 FTP 服务", "Built-in FTP server", "Встроенный FTP" },
     /* S_FTP_ON */     { "运行中", "running", "работает" },
     /* S_FTP_OFF */    { "已停止", "stopped", "остановлен" },
@@ -203,4 +203,15 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
     /* S_LAUNCH */     { "启动", "start", "запуск" },
     /* S_STOP */       { "停止", "stop", "стоп" },
     /* S_IPLINE */     { "地址", "address", "адрес" },
+
+    /* S_RB_TITLE */   { "重启到 hekate", "Reboot to hekate", "Перезагрузка в hekate" },
+    /* S_RB_HINT */    { "写入 /atmosphere/reboot_payload.bin 后重启。重启会自动进 hekate 主菜单，而不是回到大气层。",
+                         "Writes /atmosphere/reboot_payload.bin then reboots. After reboot you land in hekate's menu, not CFW.",
+                         "Записывает /atmosphere/reboot_payload.bin и перезагружает в меню hekate." },
+    /* S_RB_OK */      { "payload 已就绪", "payload ready", "payload готов" },
+    /* S_RB_MISS */    { "没找到 hekate payload：卡根目录放一个 hekate_*.bin 或 payload.bin",
+                         "No hekate payload found: put hekate_*.bin or payload.bin at SD root",
+                         "Не найден payload: положите hekate_*.bin в корень SD" },
+    /* S_RB_SRC */     { "来源", "source", "источник" },
+    /* S_RB_PREP */    { "仅准备不重启", "prepare only", "только подготовить" },
 };
