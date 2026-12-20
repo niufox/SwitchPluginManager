@@ -1099,7 +1099,8 @@ static std::string toolsListJson(bool allowReboot)
         char b[64];
         snprintf(b, sizeof(b), ",\"readOnlyHint\":%s,\"destructiveHint\":%s}",
                  readOnly ? "true" : "false", destructive ? "true" : "false");
-        return std::string("{\"name\":\"") + name + "\",\"description\":\"" + jEsc(desc) + "\",\"inputSchema\":" + schema + ",\"annotations\":{\"title\":\"" + name + "\"" + b;
+        // b 末尾的 } 关闭 annotations，再补一个 } 关闭整个工具对象
+        return std::string("{\"name\":\"") + name + "\",\"description\":\"" + jEsc(desc) + "\",\"inputSchema\":" + schema + ",\"annotations\":{\"title\":\"" + name + "\"" + b + "}";
     };
     std::string t = "[";
     t += tool("switch_info", "Read-only: Switch model, firmware, Atmosphere clues (package3/hekate/emuMMC) and SD total/free space.",
@@ -1201,7 +1202,7 @@ static std::string handleOneRpc(const MJ& req, bool& isNotification, const std::
         std::string r = "{\"protocolVersion\":" + jq(pv) +
             ",\"capabilities\":{\"tools\":{\"listChanged\":false}}"
             ",\"serverInfo\":{\"name\":\"switch-plugin-manager\",\"title\":\"Switch Plugin Manager MCP (SD tools)\",\"version\":\"" MCP_VERSION "\"}"
-            ",\"instructions\":\"Lightweight MCP server inside Switch Plugin Manager v" MCP_VERSION ". Tools read/write the Switch SD card (sdmc:). Paths are relative to the SD root. Read-only mode blocks all writes; deletes go to switch/PluginManager/trash and can be restored with sd_restore; overwrites are backed up under switch/PluginManager/backup/mcp/.\"}";
+            ",\"instructions\":\"Lightweight MCP server inside Switch Plugin Manager v" MCP_VERSION " that exposes the Switch SD card (sdmc:) as tools. Paths are relative to the SD root without the sdmc: prefix, e.g. 'switch' or 'atmosphere/contents'. Start with switch_info and diag_summary to orient yourself; then inspect with sd_list_dir, sd_search, sd_stat and sd_read_file, modify with sd_write_file, sd_mkdir, sd_move, sd_rename and sd_unzip, and remove with sd_delete (safe delete: moved to switch/PluginManager/trash, reversible with sd_restore). Overwrites are backed up under switch/PluginManager/backup/mcp/. Writes are refused in read-only mode and for /Nintendo/**, /emuMMC/** and *.keys.\"}";
         return rpcResult(idRaw, r);
     }
     if (method == "ping") return rpcResult(idRaw, "{}");

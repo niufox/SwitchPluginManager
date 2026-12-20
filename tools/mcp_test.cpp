@@ -86,6 +86,23 @@ int main()
     r = mcpHandleRpcBody("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}", "test");
     check(has(r, "switch_info") && has(r, "sd_read_file") && has(r, "sd_delete") && has(r, "sd_restore") && has(r, "sd_unzip"), "tools/list contains SD tools");
     check(has(r, "reboot_to_hekate"), "reboot_to_hekate exposed only when mcp_allow_reboot=1 (here 1)");
+    {
+        // tools/list 必须是严格合法的 JSON：大括号/方括号配平，且每个工具对象都闭合
+        int cb = 0, sb = 0; bool str = false;
+        for (size_t i = 0; i < r.size(); i++) {
+            char c = r[i];
+            if (str) { if (c == '\\' && i + 1 < r.size()) i++; else if (c == '"') str = false; continue; }
+            if (c == '"') str = true;
+            else if (c == '{') cb++;
+            else if (c == '}') cb--;
+            else if (c == '[') sb++;
+            else if (c == ']') sb--;
+        }
+        check(cb == 0 && sb == 0 && !str, "tools/list JSON braces/brackets balanced");
+        check(has(r, "\"annotations\":{\"title\":\"switch_info\",\"readOnlyHint\":true,\"destructiveHint\":false}}"),
+              "tools/list closes each tool object after annotations");
+        check(r.find("]}") != std::string::npos, "tools/list ends with tools array");
+    }
 
     printf("== read-only mode (config mcp_ro=1) ==\n");
     r = callTool("sd_write_file", "{\"path\":\"switch/test.txt\",\"content\":\"hi\"}");
