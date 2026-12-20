@@ -483,9 +483,22 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
                     "Switched to read/write mode",
                     "Режим чтения и записи" },
 
+    /* S_WAIT_TITLE */ { "等待池", "Wait list", "Очередь" },
+    /* S_WAIT_ADDED */ { "已加入等待池", "Added to wait list", "Добавлено в очередь" },
+    /* S_WAIT_DUP */ { "已在下载或等待池中", "Already downloading or queued", "Уже загружается или в очереди" },
+    /* S_WAIT_EMPTY */ { "等待池是空的", "Wait list is empty", "Очередь пуста" },
+    /* S_WAIT_EMPTY_HINT */ { "后台下载进行中再点「安装/下载」，新任务会排到这里，当前任务结束后自动开始",
+                    "Tap Install/Download again while a background job runs: new jobs wait here and start automatically",
+                    "Нажмите «Установить» во время фоновой загрузки — новые задачи встанут в очередь и стартуют сами" },
+    /* S_WAIT_CURRENT */ { "当前任务", "Current job", "Текущая задача" },
+    /* S_WAIT_NONE */ { "当前没有进行中的任务", "No job is running right now", "Сейчас нет активной задачи" },
+    /* S_WAIT_QUEUED */ { "等待中", "queued", "в очереди" },
+    /* S_WAIT_REMOVED */ { "已从等待池移除", "Removed from wait list", "Удалено из очереди" },
+    /* S_WAIT_REMOVE */ { "移除", "remove", "убрать" },
+
 };
 
 
-static_assert((int)S_COUNT == 199, "SZ enum count changed: update strings.cpp");
+static_assert((int)S_COUNT == 209, "SZ enum count changed: update strings.cpp");
 static_assert(sizeof(SZ) / sizeof(SZ[0]) == (size_t)S_COUNT, "SZ rows != S_COUNT");
 static_assert(sizeof(kDb) / sizeof(kDb[0]) == 13, "kDb count changed");

@@ -91,6 +91,7 @@ enum {
     HOT_DIAG_FIX, HOT_EXPORT_FIX, HOT_UMS_YES, HOT_UMS_NO,
     HOT_COMPAT_YES, HOT_COMPAT_NO,
     HOT_MCP_TOGGLE, HOT_MCP_RO,
+    HOT_WAITPOOL, HOT_WAIT_CLOSE, HOT_WAIT_DEL, HOT_WAIT_ROW,
 };
 struct Hot { int x, y, w, h, act, arg; };
 static std::vector<Hot> g_hots;
@@ -673,6 +674,16 @@ static bool g_jobDialog = false;
 static int  g_jobErrT = 0;
 static std::string g_jobErrName, g_jobErrText;
 static int  g_frameTick = 0;
+
+// 后台下载等待池：当前任务进行中时再点的安装/下载会排到这里（FIFO），当前任务结束后自动开始
+struct WaitItem {
+    int dbIndex = -1;
+    bool fromCache = false;
+    std::string name, ver;
+};
+static std::vector<WaitItem> g_waitPool;
+static bool g_waitDialog = false;   // 等待池面板是否打开
+static int  g_waitSel = 0;          // 等待池面板里选中的行
 
 static int jobBarState()
 {
@@ -1532,7 +1543,7 @@ static void jobReapThread()
 }
 
 // 主线程每帧调用：处理状态迁移、回收线程、弹完成框 / toast
-static void pollJob()
+static void pollJobCore()
 {
     if (g_jobErrT > 0) g_jobErrT--;
     if (!g_jobThreadRunning) return;
@@ -1540,6 +1551,7 @@ static void pollJob()
     bool isFix = (g_job.jobKind == JOB_FIX);
     if (ph == BG_WAIT && !isFix && !g_jobDialog) {
         g_jobDialog = true;
+        g_waitDialog = false;
         g_detailKind = 0;
         g_confirmReboot = false;
     }
@@ -1571,17 +1583,30 @@ static void pollJob()
     }
 }
 
+static bool waitPoolContains(int di);
+
 static void startInstallNow(int di, bool fromCache)
 {
     if (di < 0 || di >= kDbCount) return;
     const DbEntry& e = kDb[di];
 
     if (jobIsActive()) {
-        toast(std::string(L(S_BG_BUSY)) + (g_job.name.empty() ? std::string("-") : g_job.name));
+        // 已有任务在跑：加入等待池（FIFO），当前任务结束后自动开始
+        if (waitPoolContains(di) || (g_job.jobKind == JOB_INSTALL && g_job.dbIndex == di)) {
+            toast(std::string(L(S_WAIT_DUP)) + "  " + (e.name ? e.name : ""));
+            return;
+        }
+        WaitItem w;
+        w.dbIndex = di;
+        w.fromCache = fromCache;
+        w.name = e.name ? e.name : "";
+        w.ver = e.latest ? e.latest : "";
+        g_waitPool.push_back(w);
+        toast(std::string(L(S_WAIT_ADDED)) + " (" + std::to_string((int)g_waitPool.size()) + ")  " + w.name);
         return;
     }
     if (g_jobThreadRunning) {
-        pollJob();   // 回收刚结束的线程
+        pollJobCore();   // 回收刚结束的线程
         if (g_jobThreadRunning) return;
     }
 
@@ -1644,14 +1669,41 @@ static void startInstallNow(int di, bool fromCache)
     toast(fromCache ? L(S_INSTALLING) : L(S_BG_STARTED));
 }
 
+static bool waitPoolContains(int di)
+{
+    for (size_t i = 0; i < g_waitPool.size(); i++)
+        if (g_waitPool[i].dbIndex == di) return true;
+    return false;
+}
+
+// 等待池驱动：当前没有活动任务时，从队首取一个开始安装/下载；若该项直接失败（缓存缺失等）继续取下一个
+static void waitPoolPump()
+{
+    static bool inPump = false;
+    if (inPump) return;
+    inPump = true;
+    while (!g_waitPool.empty() && !jobIsActive() && !g_jobThreadRunning) {
+        WaitItem w = g_waitPool.front();
+        g_waitPool.erase(g_waitPool.begin());
+        if (g_waitSel >= (int)g_waitPool.size()) g_waitSel = g_waitPool.empty() ? 0 : (int)g_waitPool.size() - 1;
+        if (g_waitSel < 0) g_waitSel = 0;
+        startInstallNow(w.dbIndex, w.fromCache);
+        if (jobIsActive() || g_jobThreadRunning) break;
+    }
+    inPump = false;
+}
+
+// 主线程每帧调用：状态迁移 / 回收线程，并驱动等待池自动开始下一个
+static void pollJob()
+{
+    pollJobCore();
+    waitPoolPump();
+}
+
 // 安装前拦截：不适配 / 注意 / 未验证先弹确认框（默认取消）；明确不适配需用户手动选「仍要下载」二次确认
 static void startInstall(int di, bool fromCache)
 {
     if (di < 0 || di >= kDbCount) return;
-    if (jobIsActive()) {
-        toast(std::string(L(S_BG_BUSY)) + (g_job.name.empty() ? std::string("-") : g_job.name));
-        return;
-    }
     CompatStatus st = compatStatusForKey(kDb[di].key);
     if (st != COMPAT_OK) {
         g_compatConfirm = true;
@@ -1672,7 +1724,7 @@ static void startFix(int act)
         return;
     }
     if (g_jobThreadRunning) {
-        pollJob();
+        pollJobCore();
         if (g_jobThreadRunning) return;
     }
     const char* nm = "fix";
@@ -2239,12 +2291,167 @@ static void drawMcpPage()
     addHot(bx2, by, bw, bh, HOT_MCP_RO, 0);
 }
 
+static void drawPanelBg(int x, int y, int w, int h, uint32_t accent);
+
+// 等待池：移除一项
+static void waitPoolRemove(int idx)
+{
+    if (idx < 0 || idx >= (int)g_waitPool.size()) return;
+    g_waitPool.erase(g_waitPool.begin() + idx);
+    if (g_waitSel >= (int)g_waitPool.size()) g_waitSel = g_waitPool.empty() ? 0 : (int)g_waitPool.size() - 1;
+    if (g_waitSel < 0) g_waitSel = 0;
+    toast(L(S_WAIT_REMOVED));
+}
+
+static void openWaitDialog()
+{
+    g_waitDialog = true;
+    g_detailKind = 0;
+    g_confirmReboot = false;
+    g_umsDialog = false;
+    g_compatConfirm = false;
+    if (g_waitSel >= (int)g_waitPool.size()) g_waitSel = g_waitPool.empty() ? 0 : (int)g_waitPool.size() - 1;
+    if (g_waitSel < 0) g_waitSel = 0;
+}
+
+static void drawWaitDialog()
+{
+    if (!g_waitDialog) return;
+    blendRect(0, 0, SCR_W, SCR_H, C_BLACK, 205);
+
+    const int pw = 980;
+    const int rowH = 68, rowGap = 10, maxRows = 5;
+    int n = (int)g_waitPool.size();
+    int rows = n < maxRows ? n : maxRows;
+    int listH = rows > 0 ? rows * (rowH + rowGap) - rowGap : 92;
+    int ph = 190 + 72 + 16 + listH + 86;
+    int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2;
+    if (y < 12) y = 12;
+    drawPanelBg(x, y, pw, ph, C_ACCENT);
+
+    // 标题 + 数量徽章
+    drawT(x + 36, y + 24, L(S_WAIT_TITLE), C_HEAD, true);
+    {
+        char cb[24];
+        snprintf(cb, sizeof(cb), "%d", n);
+        int bw = pillWidth(cb);
+        int bx = x + pw - 36 - bw;
+        roundRect(bx, y + 18, bw, 38, 19, n > 0 ? C_PANEL2 : C_PANEL);
+        roundRectOutline(bx, y + 18, bw, 38, 19, C_LINE, 1);
+        drawT(bx + 12, y + 22, cb, n > 0 ? C_ACCENT : C_DIM, true);
+    }
+
+    // 当前任务
+    int cy = y + 78;
+    roundRectBlend(x + 36, cy, pw - 72, 72, 14, C_PANEL2, 226);
+    roundRectOutline(x + 36, cy, pw - 72, 72, 14, C_LINE, 1);
+    int ix = x + 54;
+    int phj = g_job.phase.load(std::memory_order_acquire);
+    bool act = jobIsActive() || jobBarState() == 1;
+    if (act) {
+        const char* icon = "↓";
+        uint32_t icol = C_ACCENT;
+        if (g_job.jobKind == JOB_FIX) { icon = "X"; }
+        else if (g_job.dbIndex >= 0 && g_job.dbIndex < kDbCount) { icon = kDb[g_job.dbIndex].icon; icol = kDb[g_job.dbIndex].color; }
+        drawBadge(ix, cy + 12, 48, icon, icol);
+
+        drawT(ix + 60, cy + 6, L(S_WAIT_CURRENT), C_DIM);
+        drawFit(ix + 60, cy + 32, pw - 72 - 60 - 440, g_job.name, C_HEAD, true);
+
+        std::string st;
+        if (phj == BG_FETCH) st = L(S_BG_FETCH);
+        else if (phj == BG_DOWNLOAD) st = L(S_BG_DOWNLOAD);
+        else if (phj == BG_INSTALL) st = L(S_BG_INSTALL);
+        else if (phj == BG_FIX) st = L(S_FIX_RUN);
+        else if (phj == BG_WAIT) st = L(S_DL_DONE_TITLE);
+        else st = L(S_BG_DOWNLOAD);
+        if (phj == BG_DOWNLOAD) {
+            size_t now = g_job.now.load(std::memory_order_relaxed);
+            size_t tot = g_job.total.load(std::memory_order_relaxed);
+            if (tot > 0) {
+                if (now > tot) now = tot;
+                int pct = (int)((unsigned long long)now * 100ULL / (unsigned long long)tot);
+                st += "  " + std::to_string(pct) + "%";
+            }
+        }
+        drawFit(x + pw - 36 - 400, cy + 36, 390, st, C_ACCENT, true);
+    } else {
+        drawT(ix, cy + 22, L(S_WAIT_NONE), C_DIM);
+    }
+
+    // 等待列表
+    int ly = cy + 72 + 16;
+    if (n == 0) {
+        roundRectBlend(x + 36, ly, pw - 72, 92, 14, C_PANEL, 190);
+        roundRectOutline(x + 36, ly, pw - 72, 92, 14, C_LINE, 1);
+        drawT(x + 56, ly + 16, L(S_WAIT_EMPTY), C_TEXT, true);
+        drawFit(x + 56, ly + 52, pw - 112, L(S_WAIT_EMPTY_HINT), C_DIM);
+    } else {
+        int first = 0;
+        if (g_waitSel >= first + rows) first = g_waitSel - rows + 1;
+        if (first > n - rows) first = n - rows;
+        if (first < 0) first = 0;
+        for (int k = 0; k < rows; k++) {
+            int idx = first + k;
+            if (idx >= n) break;
+            const WaitItem& w = g_waitPool[idx];
+            int ry = ly + k * (rowH + rowGap);
+            bool seld = (idx == g_waitSel);
+            roundRectBlend(x + 36, ry, pw - 72, rowH, 14, seld ? C_PANEL2 : C_PANEL, seld ? 236 : 205);
+            roundRectOutline(x + 36, ry, pw - 72, rowH, 14, seld ? C_ACCENT : C_LINE, seld ? 2 : 1);
+
+            drawBadge(x + 54, ry + 10, 48,
+                      (w.dbIndex >= 0 && w.dbIndex < kDbCount) ? kDb[w.dbIndex].icon : "?",
+                      (w.dbIndex >= 0 && w.dbIndex < kDbCount) ? kDb[w.dbIndex].color : C_PANEL3);
+
+            int kbw = textW("X") + 18;
+            int kbx = x + pw - 36 - 12 - kbw;
+            int qw = textW(L(S_WAIT_QUEUED)) + 28;
+            int textMax = (kbx - 12 - qw - 16) - (x + 116);
+
+            drawFit(x + 116, ry + 8, textMax, w.name, C_HEAD, true);
+            std::string sub = w.fromCache ? std::string(L(S_DL_CACHED)) : std::string(L(S_WAIT_QUEUED));
+            if (!w.ver.empty()) {
+                std::string v = w.ver;
+                if (v[0] != 'v' && v[0] != 'V') v = "v" + v;
+                sub = v + "   ·   " + (w.fromCache ? std::string(L(S_DL_CACHED)) : std::string(L(S_WAIT_QUEUED)));
+            }
+            drawFit(x + 116, ry + 36, textMax, sub, C_DIM);
+
+            {
+                int qx = kbx - 12 - qw;
+                roundRect(qx, ry + 17, qw, 34, 17, C_PANEL2);
+                roundRectOutline(qx, ry + 17, qw, 34, 17, C_ACCENT, 1);
+                drawT(qx + 14, ry + 20, L(S_WAIT_QUEUED), C_ACCENT);
+            }
+
+            roundRect(kbx, ry + 16, kbw, 36, 10, C_PANEL3);
+            roundRectOutline(kbx, ry + 16, kbw, 36, 10, C_LINE, 1);
+            drawT(kbx + 9, ry + 20, "X", C_ACCENT, true);
+            addHot(kbx - 6, ry + 6, kbw + 12, 56, HOT_WAIT_DEL, idx);
+
+            addHot(x + 36, ry, pw - 72 - 70, rowH, HOT_WAIT_ROW, idx);
+        }
+        if (n > rows) {
+            std::string more = "+" + std::to_string(n - rows);
+            drawT(x + pw - 36 - textW(more.c_str()), y + ph - 46, more, C_DIM);
+        }
+    }
+}
+
 static void drawFooter()
 {
     int y = SCR_H - FOOT_H;
     blendRect(0, y, SCR_W, FOOT_H, C_BG, 204);
     fillRect(0, y, SCR_W, 1, C_LINE);
 
+    if (g_waitDialog) {
+        HintSpec hs[2]; int n = 0;
+        if (!g_waitPool.empty()) hs[n++] = { "X", L(S_WAIT_REMOVE), HOT_WAIT_DEL, g_waitSel };
+        hs[n++] = { "B", L(S_FIXTXT_CLOSE), HOT_WAIT_CLOSE, 0 };
+        drawKeyHints(hs, n, y + 12);
+        return;
+    }
     if (g_umsDialog) {
         const char* t = L(S_FIXTXT_HINT);
         drawT((SCR_W - textW(t)) / 2, y + 14, t, C_DIM);
@@ -2322,8 +2529,13 @@ static void drawFooter()
     drawT(28, y + 14, leftHint, C_DIM);
 
     const char* ex = (g_lang == LNG_ZH) ? "退出" : (g_lang == LNG_EN) ? "exit" : "выход";
-    HintSpec hs[1] = { { "+", ex, HOT_EXIT, 0 } };
-    drawKeyHints(hs, 1, y + 12);
+    char wl[64];
+    snprintf(wl, sizeof(wl), "%s %d", L(S_WAIT_TITLE), (int)g_waitPool.size());
+    bool showPool = !g_waitPool.empty() || jobIsActive();
+    HintSpec hs[2]; int hn = 0;
+    if (showPool) hs[hn++] = { "-", wl, HOT_WAITPOOL, 0 };
+    hs[hn++] = { "+", ex, HOT_EXIT, 0 };
+    drawKeyHints(hs, hn, y + 12);
 }
 
 static void drawToast()
@@ -3327,8 +3539,28 @@ static void drawJobBar()
     std::string subLine = phaseText + (sizeText.empty() ? std::string() : "   " + sizeText);
     drawFit(x + 62, y + 33, 350, subLine, C_TEXT);
 
-    // 右侧：线路 + 百分比 + 进度条
-    int barX = x + 440, barW = w - 440 - 96;
+    // 右侧：线路 + 百分比 + 进度条；最右上角是等待池 pill（不遮挡百分比）
+    int poolRight = x + w - 24;
+    int pillW = 0;
+    {
+        int poolN = (int)g_waitPool.size();
+        if (poolN > 0) {
+            char pb[64];
+            snprintf(pb, sizeof(pb), "%s %d", L(S_WAIT_TITLE), poolN);
+            pillW = pillWidth(pb);
+            int ppx = x + w - 24 - pillW;
+            roundRectBlend(ppx, y + 7, pillW, 30, 15, C_PANEL2, 232);
+            roundRectOutline(ppx, y + 7, pillW, 30, 15, C_ACCENT, 1);
+            drawT(ppx + 12, y + 9, pb, C_ACCENT);
+            addHot(ppx - 6, y + 2, pillW + 12, 42, HOT_WAITPOOL, 0);
+            poolRight = ppx - 14;
+        }
+    }
+    int rightEdge = poolRight - (pillW > 0 ? 6 : 0);
+    int barX = x + 440;
+    int pctReserve = 56;
+    int barW = rightEdge - pctReserve - 10 - barX;
+    if (barW < 160) barW = 160;
     int barY = y + 38;
     std::string route = jobRouteNow();
     if (route.empty() && (ph == BG_INSTALL || ph == BG_WAIT)) {
@@ -3337,7 +3569,7 @@ static void drawJobBar()
     }
     if (!route.empty()) {
         std::string rt = std::string(L(S_BG_SOURCE)) + ": " + route;
-        drawT(x + w - 24 - textW(rt), y + 8, rt, C_DIM);
+        drawFit(poolRight - 360, y + 8, 360, rt, C_DIM);
     }
 
     roundRect(barX, barY, barW, 10, 5, C_PANEL2);
@@ -3351,7 +3583,7 @@ static void drawJobBar()
         int fillW = barW > 10 ? (barW - 4) * pct / 100 : 0;
         if (fillW > 0) roundRect(barX + 2, barY + 2, fillW < 6 ? 6 : fillW, 6, 3, C_ACCENT);
         snprintf(pctBuf, sizeof(pctBuf), "%d%%", pct);
-        drawT(x + w - 24 - textW(pctBuf), y + 30, pctBuf, C_ACCENT, true);
+        drawT(rightEdge - textW(pctBuf), y + 30, pctBuf, C_ACCENT, true);
     } else {
         // 不确定进度：滑块来回移动（NEXUS 蓝，不使用第二强调色）
         int segW = 150;
@@ -3517,6 +3749,7 @@ static void renderFrame()
     if (g_compatConfirm) drawCompatConfirm();
     drawJobDialog();
     if (g_umsDialog) drawUmsDialog();
+    if (g_waitDialog) drawWaitDialog();
     drawFooter();
     drawToast();
 }
@@ -3974,6 +4207,18 @@ static void handleHot(const Hot& h)
     case HOT_CONFIRM_YES:
         doRebootConfirmed();
         break;
+    case HOT_WAITPOOL:
+        openWaitDialog();
+        break;
+    case HOT_WAIT_CLOSE:
+        g_waitDialog = false;
+        break;
+    case HOT_WAIT_DEL:
+        waitPoolRemove(h.arg);
+        break;
+    case HOT_WAIT_ROW:
+        if (h.arg >= 0 && h.arg < (int)g_waitPool.size()) g_waitSel = h.arg;
+        break;
     default: break;
     }
 }
@@ -4006,6 +4251,8 @@ static void handleTouch()
                 if (h.act != HOT_COMPAT_NO && h.act != HOT_COMPAT_YES && h.act != HOT_BACK) continue;
             } else if (g_confirmReboot) {
                 if (h.act != HOT_CONFIRM_NO && h.act != HOT_CONFIRM_YES && h.act != HOT_BACK) continue;
+            } else if (g_waitDialog) {
+                if (h.act != HOT_WAIT_CLOSE && h.act != HOT_WAIT_DEL && h.act != HOT_WAIT_ROW) continue;
             } else if (g_detailKind) {
                 if (!isDetailHot(h.act)) continue;
             }
@@ -4015,7 +4262,7 @@ static void handleTouch()
                 break;
             }
         }
-        if (!handled && !g_umsDialog && !g_jobDialog && !g_compatConfirm && !g_confirmReboot && g_detailKind && g_panelH > 0) {
+        if (!handled && !g_umsDialog && !g_jobDialog && !g_compatConfirm && !g_confirmReboot && !g_waitDialog && g_detailKind && g_panelH > 0) {
             // 点详情面板内部不关闭；点面板外关闭
             bool inside = tx >= g_panelX && tx <= g_panelX + g_panelW &&
                           ty >= g_panelY && ty <= g_panelY + g_panelH;
@@ -4124,6 +4371,15 @@ int main(int argc, char** argv)
                 if (g_confirmSel == 0) g_confirmReboot = false;
                 else doRebootConfirmed();
             }
+        } else if (g_waitDialog) {
+            if (dn & HidNpadButton_Plus) { g_quit = true; break; }
+            if (dn & (HidNpadButton_B | HidNpadButton_Minus)) g_waitDialog = false;
+            else if (!g_waitPool.empty()) {
+                int wn = (int)g_waitPool.size();
+                if (dn & (HidNpadButton_Up | HidNpadButton_StickLUp)) g_waitSel = (g_waitSel + wn - 1) % wn;
+                if (dn & (HidNpadButton_Down | HidNpadButton_StickLDown)) g_waitSel = (g_waitSel + 1) % wn;
+                if (dn & HidNpadButton_X) waitPoolRemove(g_waitSel);
+            }
         } else if (g_detailKind) {
             if (dn & HidNpadButton_Plus) { g_quit = true; break; }
             if (dn & HidNpadButton_B) g_detailKind = 0;
@@ -4161,6 +4417,7 @@ int main(int argc, char** argv)
             }
         } else {
             if (dn & HidNpadButton_Plus) { g_quit = true; break; }
+            if (dn & HidNpadButton_Minus) { openWaitDialog(); }
             if (dn & HidNpadButton_Y) {
                 if (g_tab == TAB_DIAG) exportFixTxt();
                 else g_lang = (g_lang + 1) % LNG_COUNT;
