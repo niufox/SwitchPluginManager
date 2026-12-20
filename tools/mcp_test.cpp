@@ -1,6 +1,12 @@
 // Host unit + real-socket smoke tests for the built-in MCP server (source/mcp.cpp).
 // Build: g++ -std=gnu++17 -Wall -Wextra -Isource tools/mcp_test.cpp source/mcp.cpp source/unzip.cpp -lz -lpthread -o /tmp/mcp_test
 #include "mcp.h"
+#ifdef MCP_TEST_NO_ZLIB
+#include "unzip.h"
+// CI 宿主镜像未带 zlib 头文件：只验证 MCP 其余功能时用桩代替 unzip.cpp
+bool zipExtract(const std::string&, const std::string&, UnzipResult* u, const std::string&, const std::vector<std::string>*)
+{ if (u) u->err = "zlib not available in host test build"; return false; }
+#endif
 
 #include <arpa/inet.h>
 #include <cstdio>
