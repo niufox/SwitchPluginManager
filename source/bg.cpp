@@ -1,6 +1,6 @@
 // 页面背景图解码与绘制。
 // 图像实体：data/bg.jpg（1280x720，NEXUS 蓝地球：行星弧线 + 蓝色大气辉光 + 星点）。
-// 构建时由 devkitPro 的 bin2s 转成 bg_jpg / bg_jpg_end 两个符号链进 NRO；
+// JPEG 字节流由 tools/gen_bg.py 生成为 source/bg_jpg.cpp（bg_jpg / bg_jpg_len）链进 NRO；
 // 宿主机预览构建（-DBG_HOST_FILE=...）则直接从磁盘读 JPEG。
 #include "bg.h"
 
@@ -16,7 +16,7 @@
 #ifndef BG_HOST_FILE
 extern "C" {
 extern const unsigned char bg_jpg[];
-extern const unsigned char bg_jpg_end[];
+extern const unsigned bg_jpg_len;
 }
 #endif
 
@@ -51,7 +51,7 @@ bool bgInit()
     img = stbi_load_from_memory(buf, (int)sz, &w, &h, &n, 3);
     std::free(buf);
 #else
-    int sz = (int)(bg_jpg_end - bg_jpg);
+    int sz = (int)bg_jpg_len;
     if (sz <= 0) return false;
     img = stbi_load_from_memory(bg_jpg, sz, &w, &h, &n, 3);
 #endif

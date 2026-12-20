@@ -9,7 +9,7 @@ TARGET      := PluginManager
 BUILD       := build
 SOURCES     := source
 INCLUDES    := include
-DATA        := data
+DATA        :=
 ROMFS       :=
 
 APP_TITLE   := Plugin Manager
