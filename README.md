@@ -9,11 +9,17 @@
 一个纯 libnx C++ 编写的 Nintendo Switch 自制插件管家：管理已安装插件/覆盖菜单/工具与系统模块，在线检查与安装推荐插件，重启引导到 hekate，提供 CFW 诊断、一键修复与 fix.txt 导出，还内置局域网 MCP 服务器让 AI 客户端直接读写 SD 卡。
 
 - 更新地址 / Releases：<https://github.com/niufox/SwitchPluginManager/releases>
-- 当前版本：**v3.3.0**（MIT License）
+- 当前版本：**v3.4.0**（MIT License）
 
 ![已安装](docs/screenshots/zh/01-installed.png)
 ![后台下载](docs/screenshots/zh/05-job-bar.png)
 ![诊断一键修复](docs/screenshots/zh/10-diag-fix.png)
+
+## v3.4.0 新特性
+
+- **推荐插件库从 13 个扩到 28 个**：新增 TorrentShopNX、Goldleaf、Checkpoint、SysDVR、hb-appstore、Moonlight、Sphaira、NX-Shell、sys-con、emuiibo、ldn_mitm、sys-botbase、SaltyNX、tailscale-nx、fastCFWswitch 共 15 个 GitHub 高星/活跃项目，三语简介、图标与固件适配结论一并补齐。
+- **装进子目录的 NRO 也能识别**：已安装页额外扫描一层 `/switch/<目录>/*.nro`（如 `switch/sphaira/sphaira.nro`），同名只记一次。
+- 15 个新条目沿用实时版本检测与本体自更新链路，无需写死版本号。
 
 ## v3.3.0 新特性
 
@@ -89,7 +95,7 @@
   - 12 项诊断逐条结果、建议与可修复动作、受影响文件清单；
   - 崩溃报告摘要（Title ID / 建议 / raw 片段）；
   - SD 剩余空间、0 字节 NCA 清单、可清理残留；
-  - 13 条插件×固件适配结论与来源链接。
+  - 28 条插件×固件适配结论与来源链接。
 
 ### 5. 底栏提示语与更新检查
 - 底栏主提示：`L/R 切换标签页   ↑/↓ 切换条目   A 进入   X 检查更新`，右侧保留 `+ 退出`（英/俄文同步）。
@@ -97,12 +103,12 @@
 - `X 检查更新` 除了检查已安装插件，也会检查本应用自身在 GitHub Releases 上的最新版本；有新版本时在关于页与 toast 提示「插件管家有新版本 vX.Y.Z：<地址>」。
 
 ### 6. 插件 × 固件适配表
-内置 13 条「插件 × 固件」适配数据（`source/compat.cpp`），运行时读取固件版本（如 `23.6.0`）判定：**适配 / 注意 / 不适配 / 未验证**。
+内置 28 条「插件 × 固件」适配数据（`source/compat.cpp`），运行时读取固件版本（如 `23.6.0`）判定：**适配 / 注意 / 不适配 / 未验证**。
 - 推荐页、已安装页每行显示适配徽章（适配=强调蓝、注意=`#F4B57E`、不适配=`#D31636`、未验证=灰）；推荐页把不适配项沉底置灰，已安装页把不兼容项标红。
 - 详情页显示「适配固件：声明范围 ｜ 当前固件」、注意事项与依据链接（含核对日期）。
 - 安装前拦截：非「适配」插件按 A 会弹确认框，默认选中「取消」；明确不适配需要手动选择「仍要下载」二次确认。
 - 诊断页新增「插件固件适配」检查；关于页显示当前固件与适配摘要（哪些适配/注意/不适配）。
-- 完整 13 条表、依据 URL、核对日期（2026-12-20）与数据差异备注见 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)。
+- 完整 28 条表、依据 URL、核对日期（2026-12-20）与数据差异备注见 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)。
 
 ### 7. 内置 MCP 服务器（局域网 SD 卡读写）
 侧栏新增第 5 个页签 **MCP**（关于挪到第 6 位），点一下 `A` 即可在 Switch 上启动一个轻量的 **Streamable HTTP MCP 服务器**（C++ / libnx socket，无第三方依赖），让 Claude Code、Codex、WorkBuddy 等支持 MCP 的 AI 客户端直接读写 SD 卡。
@@ -222,8 +228,8 @@ g++ -std=c++17 -Wall -Wextra -Isource tools/mcp_test.cpp source/mcp.cpp source/u
 - `source/app.cpp`：界面、输入、后台任务、诊断/修复、fix.txt 导出
 - `source/net.cpp` / `net.h`：curl 网络层、镜像探测与排序、Range 续传、config.ini
 - `source/ghjson.cpp`：极简 GitHub Releases JSON 解析
-- `source/compat.cpp` / `compat.h`：13 条插件×固件适配数据与版本比较
-- `source/strings.cpp` / `strings.h`：中/英/俄三语文案与数据库（13 个推荐插件）
+- `source/compat.cpp` / `compat.h`：28 条插件×固件适配数据与版本比较
+- `source/strings.cpp` / `strings.h`：中/英/俄三语文案与数据库（28 个推荐插件）
 - `source/unzip.cpp`：ZIP 解压（支持选择性解压与旧文件备份）
 - `source/mcp.cpp` / `mcp.h`：内置 Streamable HTTP MCP 服务器（后台 socket 线程、JSON-RPC、SD 读写工具、回收站/备份/只读/令牌）
 - `tools/mcp_test.cpp`：MCP 宿主单测与真实 socket 冒烟

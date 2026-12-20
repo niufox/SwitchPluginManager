@@ -2,7 +2,7 @@
 
 const char* const COMPAT_CHECKED = "2026-12-20";
 
-// 13 条，与 strings.cpp 的 kDb 一一对应。
+// 28 条，与 strings.cpp 的 kDb 一一对应。
 const CompatEntry kCompat[] = {
     // sys-patch：README 未声明固件范围；release note 仅提到 22.0.0 的 am hbxfix 修正。
     { "420000000000000B", false, "", "", false,
@@ -95,6 +95,114 @@ const CompatEntry kCompat[] = {
         "No official GitHub repo/release; no firmware range declared; usually bundled with CFW packs.",
         "Официального GitHub-репозитория нет; диапазон не заявлен; обычно входит в CFW." },
       "", COMPAT_CHECKED },
+
+    // ---- 3.4 补充 15 条，与 kDb 后半段一一对应 ----
+
+    // TorrentShopNX：README（ru / en / zh）未写固件或 Atmosphère 版本要求。
+    { "TorrentShopNX.nro", false, "", "", false,
+      { "README 未声明固件支持范围。",
+        "README does not declare a firmware support range.",
+        "README не указывает диапазон поддерживаемых прошивок." },
+      "https://github.com/Langegen/TorrentShopNX", COMPAT_CHECKED },
+
+    // Goldleaf：README 只提到 7.x 固件退出时的旧 USB bug，未声明支持区间。
+    { "Goldleaf.nro", false, "", "", false,
+      { "README 未声明固件支持范围（仅提到 7.x 固件退出时的旧 USB 问题）。",
+        "README declares no firmware range (only a legacy USB bug when exiting on 7.x).",
+        "README не указывает диапазон (упомянут только старый USB-баг на 7.x)." },
+      "https://github.com/XorTroll/Goldleaf", COMPAT_CHECKED },
+
+    // Checkpoint：README 与 release notes 未声明固件支持范围。
+    { "Checkpoint.nro", false, "", "", false,
+      { "README 与 release notes 未声明固件支持范围。",
+        "README and release notes do not declare a firmware support range.",
+        "README и release notes не указывают диапазон прошивок." },
+      "https://github.com/BernardoGiordano/Checkpoint", COMPAT_CHECKED },
+
+    // SysDVR：README "Requires at least firmware 6.0.0"。
+    { "00FF0000A53BB665", true, "6.0.0", "", false,
+      { "README 要求固件至少 6.0.0；串流需另配电脑或手机端客户端。",
+        "README requires firmware 6.0.0 or later; streaming needs the desktop/mobile client.",
+        "README требует прошивку 6.0.0+; для трансляции нужен клиент на ПК/телефоне." },
+      "https://github.com/exelix11/SysDVR", COMPAT_CHECKED },
+
+    // hb-appstore：最后更新 2023-03，README 未声明固件范围。
+    { "appstore.nro", false, "", "", false,
+      { "最后更新 2023-03，README 未声明固件支持范围。",
+        "Last release 2023-03; README declares no firmware range.",
+        "Последний релиз 2023-03; диапазон прошивок не указан." },
+      "https://github.com/fortheusers/hb-appstore", COMPAT_CHECKED },
+
+    // Moonlight-Switch：README 未声明固件范围，只建议 Title Redirection 启动。
+    { "Moonlight-Switch.nro", false, "", "", false,
+      { "README 未声明固件范围；建议用 Title Redirection 启动（完整内存）。",
+        "No firmware range declared; launch via Title Redirection for full RAM.",
+        "Диапазон не указан; запуск через Title Redirection (полная память)." },
+      "https://github.com/XITRIX/Moonlight-Switch", COMPAT_CHECKED },
+
+    // sphaira：README 未声明固件支持范围。
+    { "sphaira.nro", false, "", "", false,
+      { "README 未声明固件支持范围。",
+        "README does not declare a firmware support range.",
+        "README не указывает диапазон поддерживаемых прошивок." },
+      "https://github.com/NaGaa95/sphaira", COMPAT_CHECKED },
+
+    // NX-Shell：最后更新 2022-08，README 未声明固件范围。
+    { "NX-Shell.nro", false, "", "", false,
+      { "最后更新 2022-08，README 未声明固件范围；新固件上未验证。",
+        "Last release 2022-08; no firmware range declared; unverified on newer firmware.",
+        "Последний релиз 2022-08; диапазон не указан; новее не проверялось." },
+      "https://github.com/joel16/NX-Shell", COMPAT_CHECKED },
+
+    // sys-con：README 标题 "Switch FW 5.0.0+"；v0.6.5 "Updated for latest Atmosphere/FW (19.0.0)"。
+    { "690000000000000D", true, "5.0.0", "19.0.0", false,
+      { "v0.6.5 仅针对 FW 19.0.0 / Atmosphère 1.8.0+ 构建，更高固件未声明。",
+        "v0.6.5 built for FW 19.0.0 / Atmosphère 1.8.0+; newer firmware not declared.",
+        "v0.6.5 собран под FW 19.0.0 / Atmosphère 1.8.0+; новые прошивки не заявлены." },
+      "https://github.com/cathery/sys-con/releases/tag/v0.6.5", COMPAT_CHECKED },
+
+    // emuiibo：README 未声明固件范围；zip 自带 emuiibo.ovl，依赖 nx-ovlloader。
+    { "0100000000000352", false, "", "", false,
+      { "README 未声明固件范围；zip 自带 emuiibo 覆盖菜单，需 nx-ovlloader。",
+        "No firmware range declared; the zip bundles the emuiibo overlay and needs nx-ovlloader.",
+        "Диапазон не указан; в zip есть оверлей emuiibo, нужен nx-ovlloader." },
+      "https://github.com/XorTroll/emuiibo", COMPAT_CHECKED },
+
+    // ldn_mitm：README 版本表按 Atmosphère 版本配对，未声明固件范围。
+    { "4200000000000010", false, "", "", false,
+      { "版本表：1.25.1 对应 Atmosphère 1.11.1；新 AMS 需用 nightly。",
+        "README table: 1.25.1 matches Atmosphère 1.11.1; newer AMS needs nightlies.",
+        "Таблица README: 1.25.1 — Atmosphère 1.11.1; новый AMS — nightly." },
+      "https://github.com/spacemeowx2/ldn_mitm", COMPAT_CHECKED },
+
+    // sys-botbase：README 未声明固件支持范围。
+    { "430000000000000B", false, "", "", false,
+      { "README 未声明固件支持范围。",
+        "README does not declare a firmware support range.",
+        "README не указывает диапазон поддерживаемых прошивок." },
+      "https://github.com/olliz0r/sys-botbase", COMPAT_CHECKED },
+
+    // SaltyNX：README "It is required to have FW installed at least 10.0.0 version"；
+    // "No technical support for anything else than stock Atmosphere"。
+    { "0000000000534C56", true, "10.0.0", "", true,
+      { "README 要求固件 ≥ 10.0.0，仅支持原版 Atmosphère（stock）。",
+        "README requires FW 10.0.0+ and only supports stock Atmosphère.",
+        "README: FW 10.0.0+ и только стоковая Atmosphère." },
+      "https://github.com/masagrator/SaltyNX", COMPAT_CHECKED },
+
+    // tailscale-nx：README 写明仅在 Atmosphère 1.12.0 + FW 22.5.0（Mariko）实机测试。
+    { "4200000000005453", false, "", "", false,
+      { "仅在 FW 22.5.0 / Atmosphère 1.12.0（Mariko）实机测试，其他未验证。",
+        "Tested only on FW 22.5.0 / Atmosphère 1.12.0 (Mariko); others unverified.",
+        "Проверено только на FW 22.5.0 / Atmosphère 1.12.0 (Mariko)." },
+      "https://github.com/UnderwaterOverground/tailscale-nx", COMPAT_CHECKED },
+
+    // fastCFWswitch：v1.3.2 "21.0.0 compatibility"，用 libnx 4.10.0 重新编译。
+    { "fastCFWswitch.ovl", true, "", "21.0.0", false,
+      { "v1.3.2 为兼容 21.0.0 用 libnx 4.10.0 重新编译；更高固件未声明。",
+        "v1.3.2 rebuilt with libnx 4.10.0 for 21.0.0 compatibility; newer firmware not declared.",
+        "v1.3.2 пересобран на libnx 4.10.0 для 21.0.0; новые прошивки не заявлены." },
+      "https://github.com/Hartie95/fastCFWswitch/releases/tag/v1.3.2", COMPAT_CHECKED },
 };
 
 const int kCompatCount = (int)(sizeof(kCompat) / sizeof(kCompat[0]));

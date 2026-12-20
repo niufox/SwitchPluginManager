@@ -9,11 +9,17 @@
 A Nintendo Switch homebrew plugin manager written in pure libnx C++: manage installed plugins / overlays / tools and sysmodules, check and install recommended plugins online, reboot into hekate, and run CFW diagnostics with one-key fixes and fix.txt export, plus a built-in LAN MCP server that lets AI clients read and write the SD card.
 
 - Releases / updates: <https://github.com/niufox/SwitchPluginManager/releases>
-- Current version: **v3.3.0** (MIT License)
+- Current version: **v3.4.0** (MIT License)
 
 ![Installed](docs/screenshots/en/01-installed.png)
 ![Job dialog](docs/screenshots/en/05-job-dialog.png)
 ![Diagnostics](docs/screenshots/en/07-diag.png)
+
+## What's new in v3.4.0
+
+- **Recommended plugins expanded from 13 to 28**: added 15 popular, actively maintained GitHub projects — TorrentShopNX, Goldleaf, Checkpoint, SysDVR, hb-appstore, Moonlight, Sphaira, NX-Shell, sys-con, emuiibo, ldn_mitm, sys-botbase, SaltyNX, tailscale-nx and fastCFWswitch — each with zh/en/ru descriptions, icon and firmware compatibility verdict.
+- **NROs inside subfolders are detected**: the Installed tab also scans one level of `/switch/<folder>/*.nro` (e.g. `switch/sphaira/sphaira.nro`), de-duplicated by filename.
+- All 15 entries use the same live version detection and self-update pipeline; no hard-coded versions.
 
 ## What's new in v3.3.0
 
@@ -89,7 +95,7 @@ Diagnostics now has 12 items (including new “Boot prep” and “Plugin firmwa
   - all 12 diagnostic results, advice, fix availability and affected-file lists;
   - crash summary (Title ID / advice / raw snippet);
   - SD free space, zero-byte NCA list, cleanable leftovers;
-  - all 13 plugin × firmware compatibility verdicts with sources.
+  - all 28 plugin × firmware compatibility verdicts with sources.
 
 ### 5. Footer hint and update check
 - Footer hint: `L/R switch tabs   ↑/↓ move selection   A open   X check updates`, with `+ exit` on the right (zh / ru synchronized).
@@ -97,12 +103,12 @@ Diagnostics now has 12 items (including new “Boot prep” and “Plugin firmwa
 - `X check updates` checks installed plugins and also the latest GitHub Releases version of this app itself; when a newer version exists, About and the toast show `New PluginManager release vX.Y.Z: <url>`.
 
 ### 6. Plugin × firmware compatibility table
-Built-in data for 13 plugins (`source/compat.cpp`). At runtime the app reads the firmware version (e.g. `23.6.0`) and classifies each plugin as **fit / note / unsupported / unverified**.
+Built-in data for 28 plugins (`source/compat.cpp`). At runtime the app reads the firmware version (e.g. `23.6.0`) and classifies each plugin as **fit / note / unsupported / unverified**.
 - Recommend and Installed rows show a compatibility badge (fit = accent blue, note = `#F4B57E`, unsupported = `#D31636`, unverified = grey). Recommend sinks unsupported entries to the bottom and dims them; Installed turns incompatible names red.
 - Detail shows `Supported firmware: declared range | current`, caveats and the source link with check date.
 - Install gate: pressing A on a non-“fit” plugin opens a confirm dialog with **Cancel selected by default**; explicitly unsupported plugins require manually choosing “Download anyway” as a second confirmation.
 - Diagnostics has a “Plugin firmware fit” check; About shows current firmware plus a fit/note/unsupported summary.
-- Full 13-row table, source URLs, check date (2026-12-20) and data discrepancy notes: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
+- Full 28-row table, source URLs, check date (2026-12-20) and data discrepancy notes: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
 
 ### 7. Built-in MCP server (LAN SD-card read/write)
 The sidebar now has a 5th tab **MCP** (About moved to 6th). Press `A` to start a lightweight **Streamable HTTP MCP server** right on the Switch (C++ / libnx sockets, no third-party dependencies), so MCP-capable AI clients such as Claude Code, Codex and WorkBuddy can read and write the SD card directly.
@@ -221,8 +227,8 @@ Screenshots are rendered by a host stub for documentation only (not part of the 
 - `source/app.cpp`: UI, input, background jobs, diagnostics/fixes, fix.txt export
 - `source/net.cpp` / `net.h`: curl layer, mirror probing/sorting, Range resume, config.ini
 - `source/ghjson.cpp`: tiny GitHub Releases JSON parser
-- `source/compat.cpp` / `compat.h`: 13 compatibility entries and version comparison
-- `source/strings.cpp` / `strings.h`: zh/en/ru strings and database (13 recommended plugins)
+- `source/compat.cpp` / `compat.h`: 28 compatibility entries and version comparison
+- `source/strings.cpp` / `strings.h`: zh/en/ru strings and database (28 recommended plugins)
 - `source/unzip.cpp`: ZIP extraction (selective extraction and backup)
 - `source/mcp.cpp` / `mcp.h`: built-in Streamable HTTP MCP server (background socket thread, JSON-RPC, SD tools, trash/backup/read-only/token)
 - `tools/mcp_test.cpp`: MCP host unit + real-socket smoke tests

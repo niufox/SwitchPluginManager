@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-#define PM_VERSION "3.3.0"
+#define PM_VERSION "3.4.0"
 
 enum { LNG_ZH = 0, LNG_EN = 1, LNG_RU = 2, LNG_COUNT = 3 };
 

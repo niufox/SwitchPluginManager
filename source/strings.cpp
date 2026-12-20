@@ -97,6 +97,113 @@ DbEntry kDb[] = {
         "Filesystem patches, needed by some homebrew on older units.",
         "Патчи файловой системы для части homebrew." },
       KIND_SYS, 0, "FP", RGB24(27, 60, 108), "fs-patch" },
+
+    // ---- 3.4 补充：GitHub 高星 / 活跃的 Switch 自制软件与插件（共 15 条）----
+
+    { "TorrentShopNX.nro", "TorrentShopNX", "Langegen/TorrentShopNX",
+      "2.33", "2026-12-20", "https://github.com/Langegen/TorrentShopNX/releases",
+      { "俄语区热门 BitTorrent 商店：游戏目录、种子下载、边下边装到 SD/USB。",
+        "BitTorrent storefront: game catalog, torrent downloads, stream-install to SD/USB.",
+        "BitTorrent-магазин: каталог игр, торренты и установка на SD/USB на лету." },
+      KIND_TOOL, 0, "TS", RGB24(30, 64, 130), "torrentshop" },
+
+    { "Goldleaf.nro", "Goldleaf", "XorTroll/Goldleaf",
+      "1.2.1", "2026-09-22", "https://github.com/XorTroll/Goldleaf/releases",
+      { "全能文件与安装工具：装 NSP、导存档和固件、浏览 SD 与 USB。",
+        "All-in-one tool: install NSPs, export saves and firmware, browse SD and USB.",
+        "Универсальный инструмент: установка NSP, дампы, SD и USB." },
+      KIND_TOOL, 0, "GL", RGB24(25, 58, 124), "goldleaf" },
+
+    { "Checkpoint.nro", "Checkpoint", "BernardoGiordano/Checkpoint",
+      "5.3.0", "2026-10-13", "https://github.com/BernardoGiordano/Checkpoint/releases",
+      { "存档管理工具：自动识别游戏，一键备份/还原，批量导出、后台 FTP。",
+        "Save manager: auto-detects titles, one-tap backup/restore, batch export, FTP.",
+        "Менеджер сохранений: автопоиск игр, бэкап и восстановление, FTP." },
+      KIND_TOOL, 0, "CP", RGB24(21, 54, 118), "checkpoint.nro" },
+
+    { "00FF0000A53BB665", "SysDVR", "exelix11/SysDVR",
+      "6.3", "2026-02-10", "https://github.com/exelix11/SysDVR/releases",
+      { "把 Switch 画面串流到电脑（USB 或局域网），需另装 SysDVR 客户端。",
+        "Stream the Switch screen to a PC over USB or LAN; needs the SysDVR client.",
+        "Трансляция экрана Switch на ПК по USB или сети; нужен клиент SysDVR." },
+      KIND_SYS, 0, "DV", RGB24(29, 68, 136), "sysdvr.zip" },
+
+    { "appstore.nro", "hb-appstore", "fortheusers/hb-appstore",
+      "2.3.2", "2023-03-23", "https://github.com/fortheusers/hb-appstore/releases",
+      { "Homebrew App Store：在主机上直接浏览、下载和更新自制软件。",
+        "Homebrew App Store: browse, download and update homebrew on the console.",
+        "Homebrew App Store: каталог homebrew с загрузкой прямо на консоли." },
+      KIND_TOOL, 0, "AS", RGB24(33, 70, 128), "appstore.nro" },
+
+    { "Moonlight-Switch.nro", "Moonlight", "XITRIX/Moonlight-Switch",
+      "1.5.0", "2026-05-24", "https://github.com/XITRIX/Moonlight-Switch/releases",
+      { "Moonlight 串流客户端，用 Sunshine / GameStream 把电脑游戏投到 Switch。",
+        "Moonlight client: stream PC games from Sunshine / GameStream to the Switch.",
+        "Клиент Moonlight: стриминг игр с ПК через Sunshine / GameStream." },
+      KIND_TOOL, 0, "ML", RGB24(20, 48, 110), "moonlight-switch" },
+
+    { "sphaira.nro", "Sphaira", "NaGaa95/sphaira",
+      "1.1.4", "2026-12-16", "https://github.com/NaGaa95/sphaira/releases",
+      { "现代自制菜单：装包、文件管理、FTP/MTP、商店与媒体播放，可替代 hbmenu。",
+        "Modern homebrew menu: installs, file manager, FTP/MTP, stores and media player.",
+        "Современное меню homebrew: установка, файлы, FTP/MTP, магазины и медиа." },
+      KIND_TOOL, 0, "SH", RGB24(26, 62, 134), "sphaira.zip" },
+
+    { "NX-Shell.nro", "NX-Shell", "joel16/NX-Shell",
+      "4.01", "2022-08-07", "https://github.com/joel16/NX-Shell/releases",
+      { "图形化文件管理器：浏览、复制、解压与 USB 读写（2022 年后未更新）。",
+        "Graphical file manager: browse, copy, unzip and USB access (stale since 2022).",
+        "Файловый менеджер: просмотр, копирование, архивы и USB (обновлений с 2022 нет)." },
+      KIND_TOOL, 0, "NS", RGB24(31, 66, 120), "nx-shell" },
+
+    { "690000000000000D", "sys-con", "cathery/sys-con",
+      "0.6.5", "2024-11-06", "https://github.com/cathery/sys-con/releases",
+      { "通过 USB 接 Xbox、DualShock 等第三方手柄，可调死区与按键映射。",
+        "USB support for Xbox, DualShock and other third-party controllers with remapping.",
+        "Поддержка Xbox, DualShock и других геймпадов по USB с ремаппингом." },
+      KIND_SYS, 0, "SC", RGB24(23, 56, 114), "sys-con" },
+
+    { "0100000000000352", "emuiibo", "XorTroll/emuiibo",
+      "1.1.3", "2026-03-14", "https://github.com/XorTroll/emuiibo/releases",
+      { "虚拟 amiibo：配合自带的 emuiibo 覆盖菜单，在游戏里模拟任意 amiibo。",
+        "Virtual amiibo: emulates any amiibo in games, bundled overlay included.",
+        "Виртуальные amiibo: эмуляция любых amiibo в играх, оверлей в комплекте." },
+      KIND_SYS, 0, "EM", RGB24(28, 64, 126), "emuiibo.zip" },
+
+    { "4200000000000010", "ldn_mitm", "spacemeowx2/ldn_mitm",
+      "1.25.1", "2026-04-08", "https://github.com/spacemeowx2/ldn_mitm/releases",
+      { "局域网联机补丁：本地无线对战改走 LAN，配合 switch-lan-play 远程联机。",
+        "LAN-play patch: reroutes local wireless over LAN for switch-lan-play online play.",
+        "Патч LAN-play: локальная игра по LAN вместе со switch-lan-play." },
+      KIND_SYS, 0, "LD", RGB24(22, 52, 108), "ldn_mitm" },
+
+    { "430000000000000B", "sys-botbase", "olliz0r/sys-botbase",
+      "2.5", "2026-05-24", "https://github.com/olliz0r/sys-botbase/releases",
+      { "socket 远程控制主机：模拟按键、读写内存、截图，给自动化脚本和机器人用。",
+        "Remote-control the console over sockets: buttons, memory R/W, screenshots for bots.",
+        "Удалённое управление по сокетам: кнопки, память, скриншоты для ботов." },
+      KIND_SYS, 0, "BB", RGB24(30, 62, 116), "sys-botbase25" },
+
+    { "0000000000534C56", "SaltyNX", "masagrator/SaltyNX",
+      "2.1.5", "2026-12-18", "https://github.com/masagrator/SaltyNX/releases",
+      { "游戏内代码注入框架，ReverseNX-RT 等覆盖插件和 FPS 补丁的运行基础。",
+        "In-game code injection framework; base for ReverseNX-RT and plugin overlays.",
+        "Фреймворк инъекции кода в игры; основа для ReverseNX-RT и плагинов." },
+      KIND_SYS, 0, "SN", RGB24(24, 60, 128), "saltynx.zip" },
+
+    { "4200000000005453", "tailscale-nx", "UnderwaterOverground/tailscale-nx",
+      "1.5.0", "2026-12-09", "https://github.com/UnderwaterOverground/tailscale-nx/releases",
+      { "把 Tailscale 装进主机，出门也能直连家里的局域网和自制软件服务。",
+        "Runs Tailscale on the console: reach your home LAN and homebrew from anywhere.",
+        "Tailscale на консоли: доступ к домашней сети и homebrew откуда угодно." },
+      KIND_SYS, 0, "TL", RGB24(19, 50, 106), "tailscale" },
+
+    { "fastCFWswitch.ovl", "fastCFWswitch", "Hartie95/fastCFWswitch",
+      "1.3.2", "2025-11-15", "https://github.com/Hartie95/fastCFWswitch/releases",
+      { "在覆盖菜单里一键重启到不同 payload（hekate、Atmosphere 等）。",
+        "Reboot to different payloads (hekate, Atmosphere and more) from the overlay.",
+        "Перезагрузка в разные payload (hekate, Atmosphere и др.) из оверлея." },
+      KIND_OVL, 0, "FC", RGB24(32, 68, 132), "fastcfwswitch" },
 };
 
 const int kDbCount = (int)(sizeof(kDb) / sizeof(kDb[0]));
@@ -508,4 +615,4 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
 
 static_assert((int)S_COUNT == 215, "SZ enum count changed: update strings.cpp");
 static_assert(sizeof(SZ) / sizeof(SZ[0]) == (size_t)S_COUNT, "SZ rows != S_COUNT");
-static_assert(sizeof(kDb) / sizeof(kDb[0]) == 13, "kDb count changed");
+static_assert(sizeof(kDb) / sizeof(kDb[0]) == 28, "kDb count changed");

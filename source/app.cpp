@@ -871,6 +871,31 @@ static void scanCard()
             computeVerdict(it);
             g_inst.push_back(it);
         }
+        // 子目录里的 nro（如 /switch/sphaira/sphaira.nro）：只扫一层，同名只保留第一个
+        for (size_t i = 0; i < fl.size(); i++) {
+            const std::string& d = fl[i];
+            std::string sub = sdir + "/" + d;
+            std::vector<std::string> inner = listDir(sub);
+            for (size_t k = 0; k < inner.size(); k++) {
+                const std::string& f = inner[k];
+                if (!endsWith(f, ".nro")) continue;
+                bool dup = false;
+                for (size_t q = 0; q < g_inst.size(); q++)
+                    if (g_inst[q].kind == KIND_TOOL && g_inst[q].key == f) { dup = true; break; }
+                if (dup) continue;
+                Item it;
+                it.key = f;
+                it.sub = std::string("switch/") + d + "/" + f;
+                it.path = sub + "/" + f;
+                it.kind = KIND_TOOL;
+                it.mtime = fileMTime(it.path);
+                it.enabled = true;
+                it.db = dbFind(f);
+                it.name = (it.db >= 0) ? kDb[it.db].name : f.substr(0, f.size() - 4);
+                computeVerdict(it);
+                g_inst.push_back(it);
+            }
+        }
     }
 
     g_rec.clear();

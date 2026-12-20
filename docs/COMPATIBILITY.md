@@ -3,7 +3,7 @@
 核对日期 / Checked: **2026-12-20**  
 当前应用内置核对环境 / Reference environment: **Atmosphère 1.12.3 + 固件 23.6.0 + hekate 6.5.6 / Nyx 1.9.5 + sys-patch 1.6.3.0 + Ultrahand 2.6.5 + nx-ovlloader 2.0.4**
 
-> 原则：只记录各项目 **README / GitHub Release 说明中明确声明** 的支持范围。没有声明的诚实标为「未声明（未验证）」，不做猜测；应用内数据位于 `source/compat.cpp`，与 `source/strings.cpp` 的 `kDb` 13 条一一对应。
+> 原则：只记录各项目 **README / GitHub Release 说明中明确声明** 的支持范围。没有声明的诚实标为「未声明（未验证）」，不做猜测；应用内数据位于 `source/compat.cpp`，与 `source/strings.cpp` 的 `kDb` 28 条一一对应。
 
 ## 判定规则 / Rules
 
@@ -19,7 +19,7 @@
 - 安装前拦截：任一非「适配」状态按 A 安装时，会弹出确认框「仍要下载吗？（默认取消）」；明确不适配需手动选择「仍要下载」二次确认。
 - 诊断页第 11 项「插件固件适配」会列出已安装但不适配/需注意的插件，未验证项单独说明但不判异常。
 
-## 13 条适配表 / Full table (13 entries)
+## 28 条适配表 / Full table (28 entries)
 
 | # | 插件 | 应用内版本 | 声明固件范围 | 23.6.0 结论 | 依据（README / release note） |
 | --- | --- | --- | --- | --- | --- |
@@ -36,12 +36,28 @@
 | 11 | JKSV | — | 未声明 | 未验证 | [README](https://github.com/J-D-K/JKSV) 与 release notes 未声明固件范围 |
 | 12 | ovlSysmodules | 2.0 | 未声明 | 未验证 | 原仓库 `Impeeza/ovlSysmodules` 在 GitHub API 返回 404，无法核对官方说明 |
 | 13 | fs-patch | 1.0.0 | 未声明 | 未验证 | 无官方 GitHub 仓库/release，通常随 CFW 整合包附带 |
+| 14 | TorrentShopNX | 2.33 | 未声明 | 未验证 | [README](https://github.com/Langegen/TorrentShopNX)（ru / en / zh）未声明固件或 Atmosphère 版本要求 |
+| 15 | Goldleaf | 1.2.1 | 未声明 | 未验证 | [README](https://github.com/XorTroll/Goldleaf)：只提到 7.x 固件退出时的旧 USB 问题，未声明范围 |
+| 16 | Checkpoint | 5.3.0 | 未声明 | 未验证 | [README](https://github.com/BernardoGiordano/Checkpoint) 与 release notes 未声明固件范围 |
+| 17 | SysDVR | 6.3 | ≥ 6.0.0 | 适配 | [README](https://github.com/exelix11/SysDVR)："Requires at least firmware 6.0.0" |
+| 18 | hb-appstore | 2.3.2 | 未声明 | 未验证 | [README](https://github.com/fortheusers/hb-appstore) 未声明固件范围；最后更新 2023-03 |
+| 19 | Moonlight | 1.5.0 | 未声明 | 未验证 | [README](https://github.com/XITRIX/Moonlight-Switch) 未声明固件范围；建议用 Title Redirection 启动（完整内存） |
+| 20 | Sphaira | 1.1.4 | 未声明 | 未验证 | [README](https://github.com/NaGaa95/sphaira) 未声明固件支持范围 |
+| 21 | NX-Shell | 4.01 | 未声明 | 未验证 | [README](https://github.com/joel16/NX-Shell) 未声明；最后更新 2022-08，新固件上未验证 |
+| 22 | sys-con | 0.6.5 | 5.0.0 – 19.0.0 | 不适配 | [v0.6.5 release](https://github.com/cathery/sys-con/releases/tag/v0.6.5)：README 标题 "Switch FW 5.0.0+"（仅 Atmosphère）；v0.6.5 针对 FW 19.0.0 / Atmosphère 1.8.0+ 构建，更高固件未声明 |
+| 23 | emuiibo | 1.1.3 | 未声明 | 未验证 | [README](https://github.com/XorTroll/emuiibo) 未声明固件范围；zip 自带 emuiibo 覆盖菜单，需 nx-ovlloader |
+| 24 | ldn_mitm | 1.25.1 | 未声明 | 未验证 | [README](https://github.com/spacemeowx2/ldn_mitm)：版本表按 Atmosphère 配对（1.25.1 ↔ Atmosphère 1.11.1），未声明固件范围；新 AMS 需用 nightly |
+| 25 | sys-botbase | 2.5 | 未声明 | 未验证 | [README](https://github.com/olliz0r/sys-botbase) 未声明固件支持范围 |
+| 26 | SaltyNX | 2.1.5 | ≥ 10.0.0 | 注意 | [README](https://github.com/masagrator/SaltyNX)：要求固件至少 10.0.0，且仅支持原版 Atmosphère（stock） |
+| 27 | tailscale-nx | 1.5.0 | 未声明 | 未验证 | [README](https://github.com/UnderwaterOverground/tailscale-nx)：仅在 Atmosphère 1.12.0 + FW 22.5.0（Mariko）实机测试，其他固件未验证 |
+| 28 | fastCFWswitch | 1.3.2 | ≤ 21.0.0 | 不适配 | [v1.3.2 release](https://github.com/Hartie95/fastCFWswitch/releases/tag/v1.3.2)："21.0.0 compatibility"，用 libnx 4.10.0 重新编译；更高固件未声明 |
 
 ### 数据核对备注 / Notes on data discrepancies
 
 - **sys-ftpd**：应用数据库条目显示版本 `3.1.0`（2024-11-17），但 `cathery/sys-ftpd` 在 GitHub 上最新公开 release 为 `v1.0.5`（2024-11-06，声明支持到 FW 19.0.0）。适配表按可核对到的官方 release 结论记为「不适配 23.6.0」；如需实际使用请以项目仓库最新说明为准。
 - **ovlSysmodules**：原数据库仓库地址当前 404，故标为「未验证」，来源链接保留以便后续复核。
 - 未声明范围的插件并非一定不能用，只是项目方没有给出可核对的固件区间；应用不会把它们判为「不适配」。
+- **3.4 新增 15 条**（#14–#28）：均按各自 README / release note 原文录入。sys-con、fastCFWswitch 的声明上限低于 23.6.0，判为「不适配」；NX-Shell（2022-08）、hb-appstore（2023-03）长期未更新，虽未声明范围，但在新固件上属未验证。
 
 ## 应用内如何呈现 / How it appears in the app
 
@@ -50,4 +66,4 @@
 3. **安装前拦截**：按 A 安装非「适配」插件时弹确认框，默认选中「取消」；明确不适配需要用户手动选「仍要下载」二次确认。
 4. **诊断页**：第 11 项「插件固件适配」列出已安装但不适配/需注意的插件；未验证项单独说明，不判异常。
 5. **关于页**：显示当前固件与「适配 N · 注意 N · 不适配 N · 未验证 N」摘要，并列出不适配/注意的插件名。
-6. **fix.txt**：导出文件末尾附完整 13 条适配结论与来源，便于交给 AI 时一并参考。
+6. **fix.txt**：导出文件末尾附完整 28 条适配结论与来源，便于交给 AI 时一并参考。
