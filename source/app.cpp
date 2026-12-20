@@ -25,6 +25,7 @@
 #include "unzip.h"
 #include "compat.h"
 #include "mcp.h"
+#include "bg.h"
 
 #if __has_include(<switch/display/framebuffer.h>)
 #include <switch/display/framebuffer.h>
@@ -55,6 +56,18 @@ static const int SIDE_W  = 300;
 static const int FOOT_H  = 60;
 static const int ROW_H   = 86;
 static const int ROW_GAP = 10;
+
+// 侧栏标签页编号（与侧栏显示顺序一致：已安装 / 推荐 / 诊断 / MCP / 关于 / 重启引导）
+// 「重启引导」固定在侧栏最下面。
+enum {
+    TAB_INST = 0,
+    TAB_REC  = 1,
+    TAB_DIAG = 2,
+    TAB_MCP  = 3,
+    TAB_ABOUT = 4,
+    TAB_BOOT = 5,
+    TAB_COUNT = 6,
+};
 
 static const size_t IRAM_PAYLOAD_MAX_SIZE = 0x24000;     // Atmosphère reboot_payload 上限 147456
 static u8 g_rebootPayload[IRAM_PAYLOAD_MAX_SIZE] __attribute__((aligned(0x1000)));
@@ -155,6 +168,34 @@ static void vGrad(int x, int y, int w, int h, uint32_t c1, uint32_t c2)
         uint32_t cg = (g1 * (255 - t) + g2 * t) / 255;
         uint32_t cb = (b1 * (255 - t) + b2 * t) / 255;
         fillRect(x, y + r, w, 1, cr | (cg << 8) | (cb << 16) | 0xFF000000u);
+    }
+}
+
+// 半透明竖向渐变（叠在背景图上做「玻璃」顶栏/底栏）
+static void vGradBlend(int x, int y, int w, int h, uint32_t c1, int a1, uint32_t c2, int a2)
+{
+    if (h <= 0) return;
+    uint32_t r1 = c1 & 0xFF, g1 = (c1 >> 8) & 0xFF, b1 = (c1 >> 16) & 0xFF;
+    uint32_t r2 = c2 & 0xFF, g2 = (c2 >> 8) & 0xFF, b2 = (c2 >> 16) & 0xFF;
+    for (int r = 0; r < h; r++) {
+        int t = (h > 1) ? (r * 255) / (h - 1) : 0;
+        uint32_t cr = (r1 * (255 - t) + r2 * t) / 255;
+        uint32_t cg = (g1 * (255 - t) + g2 * t) / 255;
+        uint32_t cb = (b1 * (255 - t) + b2 * t) / 255;
+        int a = (a1 * (255 - t) + a2 * t) / 255;
+        blendRect(x, y + r, w, 1, cr | (cg << 8) | (cb << 16) | 0xFF000000u, a);
+    }
+}
+
+// 背景层：内嵌背景图 + 一层薄暗色罩，保证前景卡片与文字的对比度
+static void drawBackdrop()
+{
+    if (!g_buf) return;
+    if (bgReady()) {
+        bgDraw(g_buf, g_stride, SCR_W, SCR_H);
+        blendRect(0, 0, SCR_W, SCR_H, C_BG, 48);
+    } else {
+        fillRect(0, 0, SCR_W, SCR_H, C_BG);
     }
 }
 
@@ -571,9 +612,9 @@ static std::vector<std::string> g_crash;
 static std::vector<Diag>        g_diag;
 static bool                     g_diagDone = false;
 
-static int  g_tab = 0;
-static int  g_sel[5] = { 0, 0, 0, 0, 0 };
-static int  g_scroll[5] = { 0, 0, 0, 0, 0 };
+static int  g_tab = TAB_INST;
+static int  g_sel[TAB_COUNT] = { 0, 0, 0, 0, 0, 0 };
+static int  g_scroll[TAB_COUNT] = { 0, 0, 0, 0, 0, 0 };
 
 // 详情层：0 无 1 已装项 2 推荐项 3 崩溃报告 4 诊断项
 static int  g_detailKind = 0;
@@ -732,8 +773,11 @@ static void computeVerdict(Item& it)
 
 static void clampSelections()
 {
-    int totals[5] = { (int)g_inst.size(), (int)g_rec.size(), 0, (int)g_diag.size(), 0 };
-    for (int t = 0; t < 5; t++) {
+    int totals[TAB_COUNT] = { 0 };
+    totals[TAB_INST] = (int)g_inst.size();
+    totals[TAB_REC] = (int)g_rec.size();
+    totals[TAB_DIAG] = (int)g_diag.size();
+    for (int t = 0; t < TAB_COUNT; t++) {
         if (totals[t] <= 0) { g_sel[t] = 0; g_scroll[t] = 0; continue; }
         if (g_sel[t] >= totals[t]) g_sel[t] = totals[t] - 1;
         if (g_sel[t] < 0) g_sel[t] = 0;
@@ -851,11 +895,11 @@ static Item* installedByDb(int di)
 // ------------------------------------------------------------------ 忙碌 / 进度
 static void renderBusy(const char* title, const std::string& sub, double frac)
 {
-    fillRect(0, 0, SCR_W, SCR_H, C_BG);
+    drawBackdrop();
     int pw = 760, ph = 264;
     int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2;
     roundRectBlend(x - 8, y + 14, pw + 16, ph, 26, C_BLACK, 120);
-    roundRect(x, y, pw, ph, 22, C_PANEL);
+    roundRectBlend(x, y, pw, ph, 22, C_PANEL, 228);
     roundRectOutline(x, y, pw, ph, 22, C_LINE, 1);
     vGrad(x + 24, y + 1, pw - 48, 4, C_ACCENT, C_ACCENT_D);
 
@@ -2037,8 +2081,8 @@ static void runDiag()
 // ------------------------------------------------------------------ 绘制：框架
 static void drawHeader()
 {
-    fillRect(0, 0, SCR_W, HEAD_H, C_BG);
-    vGrad(0, 0, SCR_W, HEAD_H, C_RGB(13, 18, 42), C_BG);
+    // 半透明「玻璃」顶栏：顶部带一点蓝调、向下渐隐，透出背景图的星空
+    vGradBlend(0, 0, SCR_W, HEAD_H, C_RGB(16, 24, 58), 238, C_RGB(10, 13, 30), 126);
     fillRect(0, HEAD_H - 1, SCR_W, 1, C_LINE);
 
     roundRect(24, 20, 56, 56, 14, C_ACCENT);
@@ -2052,14 +2096,14 @@ static void drawHeader()
     snprintf(b, sizeof(b), "%s %s", L(S_FW), g_fw.c_str());
     int w1 = pillWidth(b);
     int x = SCR_W - 24 - w1;
-    roundRect(x, 28, w1, 40, 20, C_PANEL);
+    roundRectBlend(x, 28, w1, 40, 20, C_PANEL, 200);
     roundRectOutline(x, 28, w1, 40, 20, C_LINE, 1);
     drawT(x + 12, 32, b, C_TEXT);
 
     const char* langName = (g_lang == LNG_ZH) ? "中文" : (g_lang == LNG_EN) ? "EN" : "RU";
     int w2 = pillWidth(langName);
     int x2 = x - 10 - w2;
-    roundRect(x2, 28, w2, 40, 20, C_PANEL2);
+    roundRectBlend(x2, 28, w2, 40, 20, C_PANEL2, 224);
     roundRectOutline(x2, 28, w2, 40, 20, C_ACCENT, 1);
     drawT(x2 + 12, 32, langName, C_ACCENT);
     addHot(x2 - 6, 22, w2 + 12, 52, HOT_LANG, 0);
@@ -2067,30 +2111,36 @@ static void drawHeader()
 
 static void drawSidebar()
 {
-    const int ids[6] = { S_T_INST, S_T_REC, S_T_BOOT, S_T_DIAG, S_T_MCP, S_T_ABOUT };
-    const char* icons[6] = { "1", "2", "3", "4", "5", "i" };
+    // 按侧栏显示顺序排列（= TAB_* 编号）：已安装 / 推荐 / 诊断 / MCP / 关于 / 重启引导（固定最下面）
+    const int ids[TAB_COUNT] = { S_T_INST, S_T_REC, S_T_DIAG, S_T_MCP, S_T_ABOUT, S_T_BOOT };
+    const char* icons[TAB_COUNT] = { "1", "2", "3", "4", "5", "6" };
     int y0 = HEAD_H + 10;
-    fillRect(SIDE_W - 1, HEAD_H, 1, SCR_H - HEAD_H - FOOT_H, C_LINE);
+    int sideH = SCR_H - HEAD_H - FOOT_H;
+    blendRect(0, HEAD_H, SIDE_W - 1, sideH, C_RGB(7, 10, 26), 150);
+    fillRect(SIDE_W - 1, HEAD_H, 1, sideH, C_LINE);
 
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < TAB_COUNT; i++) {
         int y = y0 + i * 72;
         bool act = (g_tab == i);
         if (act) {
-            roundRect(16, y, SIDE_W - 32, 60, 14, C_PANEL2);
+            roundRectBlend(16, y, SIDE_W - 32, 60, 14, C_PANEL2, 228);
             roundRectOutline(16, y, SIDE_W - 32, 60, 14, C_LINE, 1);
             roundRect(22, y + 12, 4, 36, 2, C_ACCENT);
         }
         drawBadge(40, y + 11, 38, icons[i], act ? C_ACCENT : C_PANEL2);
         drawT(94, y + 13, L(ids[i]), act ? C_HEAD : C_TEXT, act);
 
-        if (i == 0 || i == 1 || i == 3) {
-            int n = (i == 0) ? (int)g_inst.size() : (i == 1) ? (int)g_rec.size() : (int)g_diag.size();
+        int n = -1;
+        if (i == TAB_INST) n = (int)g_inst.size();
+        else if (i == TAB_REC) n = (int)g_rec.size();
+        else if (i == TAB_DIAG) n = (int)g_diag.size();
+        if (n >= 0) {
             char cb[16];
             snprintf(cb, sizeof(cb), "%d", n);
             int bw = pillWidth(cb);
             int bx = SIDE_W - 40 - bw;
             if (94 + textW(L(ids[i])) + 10 <= bx) {
-                roundRect(bx, y + 12, bw, 36, 18, act ? C_PANEL3 : C_PANEL);
+                roundRectBlend(bx, y + 12, bw, 36, 18, act ? C_PANEL3 : C_PANEL, act ? 236 : 208);
                 drawT(bx + 12, y + 15, cb, act ? C_HEAD : C_DIM);
             }
         }
@@ -2109,7 +2159,7 @@ static void drawMcpPage()
 {
     int x, y, w, h;
     listArea(x, y, w, h);
-    roundRect(x, y, w, h, 18, C_PANEL);
+    roundRectBlend(x, y, w, h, 18, C_PANEL, 204);
     roundRectOutline(x, y, w, h, 18, C_LINE, 1);
     roundRect(x + 24, y + 1, w - 48, 4, 2, C_ACCENT);
 
@@ -2192,7 +2242,7 @@ static void drawMcpPage()
 static void drawFooter()
 {
     int y = SCR_H - FOOT_H;
-    fillRect(0, y, SCR_W, FOOT_H, C_BG);
+    blendRect(0, y, SCR_W, FOOT_H, C_BG, 204);
     fillRect(0, y, SCR_W, 1, C_LINE);
 
     if (g_umsDialog) {
@@ -2265,10 +2315,10 @@ static void drawFooter()
     }
 
     const char* leftHint = L(S_HINT_MAIN);
-    if (g_tab == 2) leftHint = L(S_HINT_BOOT);
-    else if (g_tab == 3) leftHint = L(S_HINT_DIAG);
-    else if (g_tab == 4) leftHint = L(S_MCP_HINT);
-    else if (g_tab == 5) leftHint = L(S_HINT_ABOUT);
+    if (g_tab == TAB_BOOT) leftHint = L(S_HINT_BOOT);
+    else if (g_tab == TAB_DIAG) leftHint = L(S_HINT_DIAG);
+    else if (g_tab == TAB_MCP) leftHint = L(S_MCP_HINT);
+    else if (g_tab == TAB_ABOUT) leftHint = L(S_HINT_ABOUT);
     drawT(28, y + 14, leftHint, C_DIM);
 
     const char* ex = (g_lang == LNG_ZH) ? "退出" : (g_lang == LNG_EN) ? "exit" : "выход";
@@ -2365,11 +2415,11 @@ static void drawScrollbar(int x, int y, int h, int total, int vis, int first)
 static void drawRowBg(int x, int y, int w, bool sel)
 {
     if (sel) {
-        roundRect(x, y, w, ROW_H, 16, C_PANEL2);
+        roundRectBlend(x, y, w, ROW_H, 16, C_PANEL2, 222);
         roundRectOutline(x, y, w, ROW_H, 16, C_ACCENT, 2);
         roundRect(x + 5, y + 16, 4, ROW_H - 32, 2, C_ACCENT);
     } else {
-        roundRect(x, y, w, ROW_H, 16, C_PANEL);
+        roundRectBlend(x, y, w, ROW_H, 16, C_PANEL, 194);
         roundRectOutline(x, y, w, ROW_H, 16, C_LINE, 1);
     }
 }
@@ -2586,7 +2636,7 @@ static void drawBootPage()
 
     // 卡 1：状态与说明
     int c1 = y, h1 = 228;
-    roundRect(x, c1, w, h1, 18, C_PANEL);
+    roundRectBlend(x, c1, w, h1, 18, C_PANEL, 200);
     roundRectOutline(x, c1, w, h1, 18, ready ? C_ACCENT : C_WARN, 1);
 
     drawFit(x + 24, c1 + 14, w - 240, L(S_RB_TITLE), C_HEAD, true);
@@ -2606,7 +2656,7 @@ static void drawBootPage()
     // 卡 2：操作按钮 + 来源信息
     int c2 = c1 + h1 + 10;
     int h2 = 166;
-    roundRect(x, c2, w, h2, 18, C_PANEL);
+    roundRectBlend(x, c2, w, h2, 18, C_PANEL, 200);
     roundRectOutline(x, c2, w, h2, 18, C_LINE, 1);
 
     int bx = x + 24, by = c2 + 18, bw = w - 48, bh = 56;
@@ -2639,7 +2689,7 @@ static void drawBootPage()
     int c3 = c2 + h2 + 10;
     int h3 = y + h - c3;
     if (h3 > 70) {
-        roundRect(x, c3, w, h3, 18, C_PANEL);
+        roundRectBlend(x, c3, w, h3, 18, C_PANEL, 200);
         roundRectOutline(x, c3, w, h3, 18, C_LINE, 1);
         drawWrapped(x + 24, c3 + (h3 - 70) / 2 + 4, w - 48, L(S_RB_UMS), C_TEXT);
     }
@@ -2787,14 +2837,14 @@ static void drawDiag()
 
     int vis = visibleRows(h);
     int total = (int)g_diag.size();
-    clampScroll(3, total, vis);
+    clampScroll(TAB_DIAG, total, vis);
     int rw = w - 18;
 
-    for (int r = 0; r < vis && g_scroll[3] + r < total; r++) {
-        int i = g_scroll[3] + r;
+    for (int r = 0; r < vis && g_scroll[TAB_DIAG] + r < total; r++) {
+        int i = g_scroll[TAB_DIAG] + r;
         const Diag& d = g_diag[i];
         int ry = y + r * (ROW_H + ROW_GAP);
-        bool sel = (i == g_sel[3]);
+        bool sel = (i == g_sel[TAB_DIAG]);
         drawRowBg(x, ry, rw, sel);
 
         uint32_t col = (d.level == 0) ? C_OK : (d.level == 1) ? C_WARN : (d.level == 2) ? C_DANGER : C_DIM;
@@ -2809,7 +2859,7 @@ static void drawDiag()
         drawPill(x + rw - 16 - vw, ry + 10, lv.c_str(), col);
         addHot(x, ry, rw, ROW_H, HOT_ROW_DIAG, i);
     }
-    drawScrollbar(x + w - 6, y, h, total, vis, g_scroll[3]);
+    drawScrollbar(x + w - 6, y, h, total, vis, g_scroll[TAB_DIAG]);
 }
 
 // ------------------------------------------------------------------ 页：关于
@@ -2817,7 +2867,7 @@ static void drawAbout()
 {
     int x, y, w, h;
     listArea(x, y, w, h);
-    roundRect(x, y, w, h, 18, C_PANEL);
+    roundRectBlend(x, y, w, h, 18, C_PANEL, 204);
     roundRectOutline(x, y, w, h, 18, C_LINE, 1);
     roundRect(x + 24, y + 1, w - 48, 4, 2, C_ACCENT);
 
@@ -2893,7 +2943,7 @@ static void drawPanelBg(int x, int y, int w, int h, uint32_t accent)
 {
     g_panelX = x; g_panelY = y; g_panelW = w; g_panelH = h;
     roundRectBlend(x - 10, y + 14, w + 20, h, 26, C_BLACK, 120);
-    roundRect(x, y, w, h, 22, C_PANEL);
+    roundRectBlend(x, y, w, h, 22, C_PANEL, 240);
     roundRectOutline(x, y, w, h, 22, C_LINE, 1);
     vGrad(x + 24, y + 1, w - 48, 4, accent, C_ACCENT_D);
 }
@@ -3241,7 +3291,7 @@ static void drawJobBar()
     uint32_t accent = errMode ? C_DANGER : (ph == BG_INSTALL ? C_WARN : C_ACCENT);
 
     roundRectBlend(x, y + 5, w, h, 18, C_BLACK, 100);
-    roundRect(x, y, w, h, 18, C_PANEL);
+    roundRectBlend(x, y, w, h, 18, C_PANEL, 204);
     roundRectOutline(x, y, w, h, 18, accent, 1);
     vGrad(x + 20, y + 1, w - 40, 3, accent, C_ACCENT_D);
 
@@ -3447,19 +3497,19 @@ static void drawCompatConfirm()
 static void renderFrame()
 {
     g_frameTick++;
-    fillRect(0, 0, SCR_W, SCR_H, C_BG);
+    drawBackdrop();
     g_hots.clear();
     g_panelW = 0; g_panelH = 0;
 
     drawHeader();
     drawSidebar();
 
-    if (g_tab == 0) drawInstalled();
-    else if (g_tab == 1) drawRecommend();
-    else if (g_tab == 2) drawBootPage();
-    else if (g_tab == 3) drawDiag();
-    else if (g_tab == 4) drawMcpPage();
-    else if (g_tab == 5) drawAbout();
+    if (g_tab == TAB_INST) drawInstalled();
+    else if (g_tab == TAB_REC) drawRecommend();
+    else if (g_tab == TAB_DIAG) drawDiag();
+    else if (g_tab == TAB_MCP) drawMcpPage();
+    else if (g_tab == TAB_ABOUT) drawAbout();
+    else if (g_tab == TAB_BOOT) drawBootPage();
 
     if (g_detailKind) drawDetail();
     if (g_confirmReboot) drawConfirm();
@@ -3749,7 +3799,7 @@ static void exportFixTxt()
 static void openRecDetail(int idx)
 {
     if (idx < 0 || idx >= (int)g_rec.size()) return;
-    g_sel[1] = idx;
+    g_sel[TAB_REC] = idx;
     g_detailKind = 2;
     g_detailIdx = idx;
 }
@@ -3757,7 +3807,7 @@ static void openRecDetail(int idx)
 static void openInstDetail(int idx)
 {
     if (idx < 0 || idx >= (int)g_inst.size()) return;
-    g_sel[0] = idx;
+    g_sel[TAB_INST] = idx;
     g_detailKind = 1;
     g_detailIdx = idx;
 }
@@ -3765,7 +3815,7 @@ static void openInstDetail(int idx)
 static void openDiagDetail(int idx)
 {
     if (!g_diagDone || idx < 0 || idx >= (int)g_diag.size()) return;
-    g_sel[3] = idx;
+    g_sel[TAB_DIAG] = idx;
     g_detailKind = 4;
     g_detailIdx = idx;
 }
@@ -3782,9 +3832,9 @@ static void openDiagFromDetail()
 static void moveSel(int delta)
 {
     int total = 0;
-    if (g_tab == 0) total = (int)g_inst.size();
-    else if (g_tab == 1) total = (int)g_rec.size();
-    else if (g_tab == 3) total = (int)g_diag.size();
+    if (g_tab == TAB_INST) total = (int)g_inst.size();
+    else if (g_tab == TAB_REC) total = (int)g_rec.size();
+    else if (g_tab == TAB_DIAG) total = (int)g_diag.size();
     if (total <= 0) return;
     int& s = g_sel[g_tab];
     s += delta;
@@ -3794,20 +3844,20 @@ static void moveSel(int delta)
 
 static void activate()
 {
-    if (g_tab == 0) {
+    if (g_tab == TAB_INST) {
         if (g_inst.empty()) { toast(L(S_EMPTY)); return; }
-        openInstDetail(g_sel[0]);
-    } else if (g_tab == 1) {
+        openInstDetail(g_sel[TAB_INST]);
+    } else if (g_tab == TAB_REC) {
         if (g_rec.empty()) { toast(L(S_EMPTY)); return; }
-        openRecDetail(g_sel[1]);
-    } else if (g_tab == 2) {
+        openRecDetail(g_sel[TAB_REC]);
+    } else if (g_tab == TAB_BOOT) {
         g_confirmSel = 0;
         g_confirmReboot = true;
-    } else if (g_tab == 3) {
+    } else if (g_tab == TAB_DIAG) {
         if (!g_diagDone) return;
         if (g_diag.empty()) { toast(L(S_EMPTY)); return; }
-        openDiagDetail(g_sel[3]);
-    } else if (g_tab == 4) {
+        openDiagDetail(g_sel[TAB_DIAG]);
+    } else if (g_tab == TAB_MCP) {
         handleHot(Hot{0, 0, 0, 0, HOT_MCP_TOGGLE, 0});
     }
 }
@@ -3816,7 +3866,7 @@ static void handleHot(const Hot& h)
 {
     switch (h.act) {
     case HOT_TAB:
-        if (h.arg >= 0 && h.arg < 6) g_tab = h.arg;
+        if (h.arg >= 0 && h.arg < TAB_COUNT) g_tab = h.arg;
         break;
     case HOT_MCP_TOGGLE: {
         if (mcpIsRunning()) {
@@ -4000,6 +4050,8 @@ int main(int argc, char** argv)
     framebufferCreate(&g_fb, nwindowGetDefault(), SCR_W, SCR_H, PIXEL_FORMAT_RGBA_8888, 2);
     framebufferMakeLinear(&g_fb);
 
+    bgInit();   // 解码内嵌背景图（data/bg.jpg），失败则退回纯色底
+
     netSetRoot(ROOT);
     netReloadConfig();
     mcpSetRoot(ROOT);
@@ -4110,22 +4162,22 @@ int main(int argc, char** argv)
         } else {
             if (dn & HidNpadButton_Plus) { g_quit = true; break; }
             if (dn & HidNpadButton_Y) {
-                if (g_tab == 3) exportFixTxt();
+                if (g_tab == TAB_DIAG) exportFixTxt();
                 else g_lang = (g_lang + 1) % LNG_COUNT;
             }
 
-            if (dn & (HidNpadButton_Right | HidNpadButton_R)) { g_tab = (g_tab + 1) % 6; holdDir = 0; }
-            if (dn & (HidNpadButton_Left | HidNpadButton_L)) { g_tab = (g_tab + 5) % 6; holdDir = 0; }
+            if (dn & (HidNpadButton_Right | HidNpadButton_R)) { g_tab = (g_tab + 1) % TAB_COUNT; holdDir = 0; }
+            if (dn & (HidNpadButton_Left | HidNpadButton_L)) { g_tab = (g_tab + TAB_COUNT - 1) % TAB_COUNT; holdDir = 0; }
 
             if (dn & (HidNpadButton_Up | HidNpadButton_StickLUp)) { moveSel(-1); holdDir = -1; holdCnt = 0; }
             if (dn & (HidNpadButton_Down | HidNpadButton_StickLDown)) { moveSel(1); holdDir = 1; holdCnt = 0; }
 
             if (dn & HidNpadButton_A) activate();
             if (dn & HidNpadButton_X) {
-                if (g_tab == 2) preparePayloadOnly();
-                else if (g_tab == 3) { g_diagDone = false; runDiag(); toast(L(S_DONE)); }
-                else if (g_tab == 4) handleHot(Hot{0, 0, 0, 0, HOT_MCP_RO, 0});
-                else if (g_tab == 0 || g_tab == 1) checkUpdates();
+                if (g_tab == TAB_BOOT) preparePayloadOnly();
+                else if (g_tab == TAB_DIAG) { g_diagDone = false; runDiag(); toast(L(S_DONE)); }
+                else if (g_tab == TAB_MCP) handleHot(Hot{0, 0, 0, 0, HOT_MCP_RO, 0});
+                else if (g_tab == TAB_INST || g_tab == TAB_REC) checkUpdates();
             }
         }
 
@@ -4141,7 +4193,7 @@ int main(int argc, char** argv)
 
         handleTouch();
 
-        if (!g_diagDone && g_tab == 3) {
+        if (!g_diagDone && g_tab == TAB_DIAG) {
             runDiag();
         }
 
