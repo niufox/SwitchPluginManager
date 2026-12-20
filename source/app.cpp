@@ -1,5 +1,5 @@
-// Plugin Manager 3.1 — Nintendo Switch homebrew (pure libnx)
-// 已装插件管理 / 模块启停 / 推荐+简介+图标+在线安装 / 重启到 hekate / 磁盘与崩溃诊断
+// Plugin Manager 3.2 — Nintendo Switch homebrew (pure libnx)
+// 已装插件管理 / 模块启停 / 推荐+简介+图标+后台下载+完成提醒 / 重启到 hekate / 磁盘与崩溃诊断
 // UI 配色：03 NEXUS 蓝地球三色法则（底 #0A0D1E，唯一强调 #4176E9，辅助文字 #B0BBBC，
 //          语义：正常=#4176E9，提醒=#F4B57E，危险=#D31636）
 #include <switch.h>
@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <atomic>
 
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -22,6 +23,7 @@
 #include "strings.h"
 #include "net.h"
 #include "unzip.h"
+#include "compat.h"
 
 #if __has_include(<switch/display/framebuffer.h>)
 #include <switch/display/framebuffer.h>
@@ -71,6 +73,9 @@ enum {
     HOT_BOOT_REBOOT, HOT_BOOT_PREP,
     HOT_BACK, HOT_INSTALL, HOT_TOGGLE, HOT_EXPORT, HOT_CRASH_VIEW,
     HOT_CONFIRM_NO, HOT_CONFIRM_YES,
+    HOT_JOB_YES, HOT_JOB_NO, HOT_CLEAN_CACHE,
+    HOT_DIAG_FIX, HOT_EXPORT_FIX, HOT_UMS_YES, HOT_UMS_NO,
+    HOT_COMPAT_YES, HOT_COMPAT_NO,
 };
 struct Hot { int x, y, w, h, act, arg; };
 static std::vector<Hot> g_hots;
@@ -83,6 +88,13 @@ static void addHot(int x, int y, int w, int h, int act, int arg = 0)
 static int  g_panelX = 0, g_panelY = 0, g_panelW = 0, g_panelH = 0;
 static bool g_confirmReboot = false;
 static int  g_confirmSel = 0;       // 0 = 取消（默认安全），1 = 重启
+static bool g_umsDialog = false;     // fix.txt 导出后的 U 盘模式引导
+static bool g_compatConfirm = false; // 插件不适配当前固件时的二次确认
+static int  g_compatSel = 0;         // 0 = 取消（默认安全），1 = 仍要下载
+static int  g_compatDi = -1;
+static bool g_compatFromCache = false;
+static std::string g_appUpdateVer, g_appUpdateUrl;
+static std::vector<std::string> g_zeroNcas;   // 0 字节 NCA 相对路径清单
 static bool g_quit = false;
 
 // ------------------------------------------------------------------ 绘图基础
@@ -536,11 +548,18 @@ struct Item {
     std::string vLatest, rDate, rUrl;
 };
 
+// 诊断可一键修复的动作（程序能自动修的才给按钮）
+enum {
+    FIX_NONE = 0, FIX_HBL, FIX_FUSEE, FIX_PATCH, FIX_CLEAN, FIX_BOOT, FIX_CRASH
+};
+
 struct Diag {
     int level = 0;        // 0 正常 1 注意 2 异常
     int title = 0;        // S_ id
     int advice = -1;      // S_ id，-1 无
+    int fix = FIX_NONE;   // FIX_*：非 0 时详情提供「X 一键修复」
     std::string detail;
+    std::string extra;    // 受影响文件清单等补充文字
     bool isErrtable = false;
 };
 
@@ -564,6 +583,82 @@ static std::string g_fw = "?";
 static std::string g_busySub;
 
 static const char* ROOT = "sdmc:";
+
+// ------------------------------------------------------------------ 后台下载任务（3.2）
+// 数据竞争约定：worker 在改变 phase 前写好相关 std::string 字段，main 先 acquire 读取 phase
+// 再读对应字段；进度/取消/决定全部用 std::atomic。这样无需锁，也不依赖 pthread。
+enum {
+    BG_IDLE = 0,     // 无任务 / 已结束
+    BG_FETCH,        // 获取 release 信息
+    BG_DOWNLOAD,     // 下载中
+    BG_WAIT,         // 下载完成，等待用户选 安装/稍后
+    BG_INSTALL,      // 解压/拷贝安装中
+    BG_FIX,          // 一键修复执行中
+    BG_DONE_OK,      // 安装/修复成功（主线程回收后 toast + 重扫）
+    BG_DONE_FAIL     // 失败（主线程回收后 toast + 错误条）
+};
+
+enum { JOB_INSTALL = 0, JOB_FIX = 1 };
+
+struct BgJob {
+    int jobKind = JOB_INSTALL;
+    int fixAct = FIX_NONE;
+    std::atomic<int> phase;
+    std::atomic<bool> cancel;
+    std::atomic<int> decide;      // 0 未决定, 1 安装, 2 稍后
+    std::atomic<size_t> now;
+    std::atomic<size_t> total;
+    std::atomic<int> routeIdx;    // 当前线路双缓冲索引 (-1 未知)
+    char routeBuf[2][96];
+
+    int dbIndex = -1;
+    bool fromCache = false;
+    int errCode = 0;              // 0 原始错误, 1 联网失败, 2 无可用资产
+    std::string name, ver, assetName, assetUrl, dlPath, source, err, installMsg;
+    unsigned long long dlSize = 0;
+
+    BgJob() : phase(BG_IDLE), cancel(false), decide(0), now(0), total(0), routeIdx(-1)
+    {
+        routeBuf[0][0] = 0;
+        routeBuf[1][0] = 0;
+    }
+};
+static BgJob g_job;
+static Thread g_jobThread;
+static bool g_jobThreadRunning = false;
+static bool g_jobDialog = false;
+static int  g_jobErrT = 0;
+static std::string g_jobErrName, g_jobErrText;
+static int  g_frameTick = 0;
+
+static int jobBarState()
+{
+    if (g_jobErrT > 0) return 2;   // 错误条（短暂停留）
+    if (!g_jobThreadRunning) return 0;
+    int ph = g_job.phase.load(std::memory_order_acquire);
+    if (ph == BG_FETCH || ph == BG_DOWNLOAD || ph == BG_INSTALL || ph == BG_FIX) return 1;
+    return 0;
+}
+
+static bool jobIsActive()
+{
+    if (!g_jobThreadRunning) return false;
+    int ph = g_job.phase.load(std::memory_order_acquire);
+    return ph == BG_FETCH || ph == BG_DOWNLOAD || ph == BG_WAIT || ph == BG_INSTALL || ph == BG_FIX;
+}
+
+static std::string sourceLabel(const std::string& src)
+{
+    if (src.empty() || src == "direct") return L(S_BG_DIRECT);
+    return src;
+}
+
+static std::string jobErrorText()
+{
+    if (g_job.errCode == 1) return std::string(L(S_NETFAIL)) + " (" + g_job.err + ")";
+    if (g_job.errCode == 2) return L(S_NOASSET);
+    return g_job.err;
+}
 
 static void toast(const std::string& s)
 {
@@ -589,6 +684,30 @@ static int cmpVer(const std::string& a, const std::string& b)
         if (va != vb) return va < vb ? -1 : 1;
     }
     return 0;
+}
+
+// ------------------------------------------------------------------ 固件适配查询
+static CompatStatus compatStatusForKey(const std::string& key, const CompatEntry** outEntry = nullptr)
+{
+    const CompatEntry* e = compatFind(key);
+    if (outEntry) *outEntry = e;
+    return compatEval(e, g_fw);
+}
+
+static const char* compatText(int st)
+{
+    if (st == COMPAT_OK) return L(S_COMPAT_OK);
+    if (st == COMPAT_NOTE) return L(S_COMPAT_NOTE);
+    if (st == COMPAT_BAD) return L(S_COMPAT_BAD);
+    return L(S_COMPAT_UNKNOWN);
+}
+
+static uint32_t compatColor(int st)
+{
+    if (st == COMPAT_OK) return C_ACCENT;
+    if (st == COMPAT_NOTE) return C_WARN;
+    if (st == COMPAT_BAD) return C_DANGER;
+    return C_DIM;
 }
 
 static int dbFind(const std::string& key)
@@ -694,8 +813,16 @@ static void scanCard()
 
     g_rec.clear();
     for (int i = 0; i < kDbCount; i++) g_rec.push_back(i);
-    std::sort(g_rec.begin(), g_rec.end(), [](int a, int b) {
+    auto compatRank = [](int di) -> int {
+        CompatStatus st = compatStatusForKey(kDb[di].key);
+        if (st == COMPAT_BAD) return 2;       // 不适配沉底
+        if (st == COMPAT_UNKNOWN) return 1;   // 未验证其次
+        return 0;                             // 适配 / 注意
+    };
+    std::sort(g_rec.begin(), g_rec.end(), [&](int a, int b) {
         if (kDb[a].essential != kDb[b].essential) return kDb[a].essential > kDb[b].essential;
+        int ra = compatRank(a), rb = compatRank(b);
+        if (ra != rb) return ra < rb;
         return a < b;
     });
 
@@ -761,24 +888,12 @@ static void showBusy(const char* title, const std::string& sub, double frac)
     framebufferEnd(&g_fb);
 }
 
-static void dlProgress(size_t now, size_t total)
-{
-    char b[200];
-    if (total > 0) {
-        snprintf(b, sizeof(b), "%s   %s / %s", g_busySub.c_str(),
-                 fmtKB((unsigned long long)now).c_str(), fmtKB((unsigned long long)total).c_str());
-        double frac = (double)now / (double)total;
-        showBusy(L(S_DOWNLOADING), b, frac);
-    } else {
-        snprintf(b, sizeof(b), "%s   %s", g_busySub.c_str(), fmtKB((unsigned long long)now).c_str());
-        showBusy(L(S_DOWNLOADING), b, -1.0);
-    }
-}
-
 // ------------------------------------------------------------------ 检查更新
 static void checkUpdates()
 {
     if (!netInit()) { toast(L(S_NETFAIL)); return; }
+    g_appUpdateVer.clear();
+    g_appUpdateUrl.clear();
 
     std::vector<int> targets;
     for (size_t i = 0; i < g_inst.size(); i++) {
@@ -786,7 +901,6 @@ static void checkUpdates()
         if (di >= 0 && kDb[di].repo && kDb[di].repo[0]) targets.push_back((int)i);
     }
     int total = (int)targets.size();
-    if (total == 0) { toast(L(S_NOENTRY)); return; }
 
     int okCnt = 0, failCnt = 0;
     std::string lastErr;
@@ -808,6 +922,28 @@ static void checkUpdates()
             if (lastErr.empty()) lastErr = ri.err;
         }
     }
+
+    // 同时检查本应用自身在 GitHub Releases 上的最新版本（公开仓库后即可命中）
+    {
+        showBusy(L(S_CHECKING), "PluginManager", -1.0);
+        ReleaseInfo ri;
+        if (netFetchLatest("niufox/SwitchPluginManager", &ri)) {
+            std::string tag = netCleanTag(ri.tag);
+            if (tag.empty()) tag = ri.tag;
+            if (cmpVer(tag, PM_VERSION) > 0) {
+                g_appUpdateVer = tag;
+                g_appUpdateUrl = "https://github.com/niufox/SwitchPluginManager/releases";
+            }
+        }
+    }
+
+    if (total == 0) {
+        if (!g_appUpdateVer.empty())
+            toast(std::string(L(S_APP_UPDATE)) + " v" + g_appUpdateVer + ": " + g_appUpdateUrl);
+        else
+            toast(L(S_NOENTRY));
+        return;
+    }
     showBusy(L(S_CHECKING), L(S_DONE), 1.0);
 
     char b[360];
@@ -817,7 +953,10 @@ static void checkUpdates()
     } else {
         snprintf(b, sizeof(b), "%s %d/%d", L(S_DONE), okCnt, total);
     }
-    toast(b);
+    std::string msg = b;
+    if (!g_appUpdateVer.empty())
+        msg += std::string("  ·  ") + L(S_APP_UPDATE) + " v" + g_appUpdateVer + ": " + g_appUpdateUrl;
+    toast(msg);
 }
 
 // ------------------------------------------------------------------ 在线下载安装
@@ -869,93 +1008,696 @@ static bool backupExisting(const std::string& src, const std::string& backupRoot
     return copyFile(src, bak);
 }
 
-static void installEntry(int di)
+// ------------------------------------------------------------------ 缓存与安装（3.2）
+struct CacheInfo {
+    bool ok = false;
+    std::string path, dir, meta, asset, ver, source;
+    unsigned long long size = 0;
+};
+
+static std::string cacheDirOf(int di)
 {
-    if (di < 0 || di >= kDbCount) return;
     const DbEntry& e = kDb[di];
-    if (!e.repo || !e.repo[0]) {
-        toast(std::string(L(S_INSTALL_FAIL)) + "  " + e.name + ": " + L(S_NOENTRY));
-        return;
-    }
-    if (!netInit()) { toast(L(S_NETFAIL)); return; }
-
-    g_busySub = e.name;
-    showBusy(L(S_CHECKING), e.name, -1);
-
-    ReleaseInfo ri;
-    if (!netFetchLatest(e.repo, &ri)) {
-        toast(std::string(L(S_INSTALL_FAIL)) + "  " + e.name + ": " + L(S_NETFAIL) + " (" + ri.err + ")");
-        return;
-    }
-
-    AssetInfo a;
-    if (!pickAsset(e, ri, &a)) {
-        toast(std::string(L(S_INSTALL_FAIL)) + "  " + e.name + ": " + L(S_NOASSET));
-        return;
-    }
-
-    std::string dlDir = std::string(ROOT) + "/switch/PluginManager/dl";
-    mkdirP(dlDir);
-    std::string tmp = dlDir + "/" + a.name;
-
-    g_busySub = std::string(e.name) + "   " + a.name;
-    showBusy(L(S_DOWNLOADING), g_busySub, 0.0);
-
-    std::string err;
-    if (!netDownload(a.url, tmp, dlProgress, &err)) {
-        remove(tmp.c_str());
-        toast(std::string(L(S_INSTALL_FAIL)) + "  " + e.name + ": " + err);
-        return;
-    }
-
-    g_busySub = e.name;
-    showBusy(L(S_INSTALLING), e.name, -1);
-
     std::string keyName = (e.key && e.key[0]) ? e.key : "misc";
-    std::string backupRoot = std::string(ROOT) + "/switch/PluginManager/backup/" + keyName;
+    return std::string(ROOT) + "/switch/PluginManager/cache/" + keyName;
+}
+
+static std::string iniValue(const std::string& content, const std::string& key)
+{
+    size_t pos = 0;
+    while (pos <= content.size()) {
+        size_t nl = content.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? content.size() + 1 : nl + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        if (line.size() > key.size() && line.compare(0, key.size(), key) == 0 && line[key.size()] == '=') {
+            std::string v = line.substr(key.size() + 1);
+            size_t a = 0;
+            while (a < v.size() && (v[a] == ' ' || v[a] == '\t')) a++;
+            return v.substr(a);
+        }
+    }
+    return std::string();
+}
+
+static bool readCache(int di, CacheInfo* out)
+{
+    if (!out) return false;
+    *out = CacheInfo();
+    if (di < 0 || di >= kDbCount) return false;
+    out->dir = cacheDirOf(di);
+    out->meta = out->dir + "/meta.ini";
+    if (!fileExists(out->meta)) return false;
+    std::string c = readFileSmall(out->meta, 4096);
+    out->asset = iniValue(c, "asset");
+    out->ver = iniValue(c, "ver");
+    out->source = iniValue(c, "source");
+    std::string sz = iniValue(c, "size");
+    out->size = (unsigned long long)strtoull(sz.c_str(), nullptr, 10);
+    if (out->asset.empty() || strstr(out->asset.c_str(), "..") || strchr(out->asset.c_str(), '/'))
+        return false;
+    out->path = out->dir + "/" + out->asset;
+    long long real = fileSize(out->path);
+    if (real <= 0) return false;
+    if (out->size == 0 || (unsigned long long)real != out->size) out->size = (unsigned long long)real;
+    out->ok = true;
+    return true;
+}
+
+static bool writeCacheMeta(int di, const std::string& asset, const std::string& ver,
+                           unsigned long long size, const std::string& source)
+{
+    if (di < 0 || di >= kDbCount) return false;
+    std::string dir = cacheDirOf(di);
+    mkdirP(std::string(ROOT) + "/switch/PluginManager/cache");
+    mkdirP(dir);
+    std::string meta = dir + "/meta.ini";
+    std::string c;
+    c += "asset=" + asset + "\n";
+    c += "ver=" + ver + "\n";
+    c += "size=" + std::to_string(size) + "\n";
+    c += "source=" + (source.empty() ? std::string("direct") : source) + "\n";
+    return writeFileAtomic(meta, c);
+}
+
+static void cleanCache(int di)
+{
+    CacheInfo ci;
+    if (readCache(di, &ci)) {
+        remove(ci.path.c_str());
+        remove((ci.path + ".part").c_str());
+        remove(ci.meta.c_str());
+        return;
+    }
+    // 元数据损坏也尽量清理目录里的残留文件
+    std::string dir = cacheDirOf(di);
+    std::vector<std::string> fl = listDir(dir);
+    for (size_t i = 0; i < fl.size(); i++) remove((dir + "/" + fl[i]).c_str());
+}
+
+// 解压 / 拷贝安装（直接在调用线程执行；3.1 的备份 + 原子替换逻辑保持不变）
+static bool installFromFile(int di, const std::string& filePath, const std::string& assetName, std::string* detailOut)
+{
     bool ok = false;
     std::string detail;
+    if (di < 0 || di >= kDbCount) { if (detailOut) *detailOut = "bad index"; return false; }
+    const DbEntry& e = kDb[di];
+    std::string keyName = (e.key && e.key[0]) ? e.key : "misc";
+    std::string backupRoot = std::string(ROOT) + "/switch/PluginManager/backup/" + keyName;
 
-    if (endsWith(a.name, ".zip")) {
+    if (endsWith(assetName, ".zip")) {
         UnzipResult ur;
-        ok = zipExtract(tmp, ROOT, &ur, backupRoot);
+        ok = zipExtract(filePath, ROOT, &ur, backupRoot);
         if (!ok) detail = ur.err.empty() ? "unzip failed" : ur.err;
         else if (ur.skipped > 0) detail = "skipped " + std::to_string(ur.skipped);
-    } else if (endsWith(a.name, ".ovl") || endsWith(a.name, ".ovls")) {
+    } else if (endsWith(assetName, ".ovl") || endsWith(assetName, ".ovls")) {
         mkdirP(std::string(ROOT) + "/switch/.overlays");
         bool keyOvl = e.key && strstr(e.key, ".ovl") != nullptr;
-        std::string fname = keyOvl ? std::string(e.key) : a.name;
+        std::string fname = keyOvl ? std::string(e.key) : assetName;
         std::string dst = std::string(ROOT) + "/switch/.overlays/" + fname;
         if (!backupExisting(dst, backupRoot, fname)) {
             detail = "backup failed";
         } else {
-            ok = copyFileAtomic(tmp, dst);
+            ok = copyFileAtomic(filePath, dst);
             if (!ok) detail = "copy failed";
         }
-    } else if (endsWith(a.name, ".nro")) {
+    } else if (endsWith(assetName, ".nro")) {
         mkdirP(std::string(ROOT) + "/switch");
         bool keyNro = e.key && strstr(e.key, ".nro") != nullptr;
-        std::string fname = keyNro ? std::string(e.key) : a.name;
+        std::string fname = keyNro ? std::string(e.key) : assetName;
         std::string dst = std::string(ROOT) + "/switch/" + fname;
         if (!backupExisting(dst, backupRoot, fname)) {
             detail = "backup failed";
         } else {
-            ok = copyFileAtomic(tmp, dst);
+            ok = copyFileAtomic(filePath, dst);
             if (!ok) detail = "copy failed";
         }
     } else {
         detail = "unsupported file";
     }
-    remove(tmp.c_str());
+    if (detailOut) *detailOut = detail;
+    return ok;
+}
 
-    scanCard();
-    showBusy(L(S_INSTALLING), e.name, 1.0);
-    if (ok) toast(std::string(L(S_INSTALL_OK)) + (detail.empty() ? std::string() : " (" + detail + ")"));
-    else toast(std::string(L(S_INSTALL_FAIL)) + "  " + e.name + (detail.empty() ? std::string() : ": " + detail));
+// ------------------------------------------------------------------ 诊断修复辅助（前向声明）
+static bool preparePayloadFile(std::string* err);
+static void runDiag();
+static bool jobCancelCb(void* user);
+static bool jobProgressCb(size_t now, size_t total, void* user);
+static void jobRouteCb(const char* name, void* user);
+static void jobFail(int code, const std::string& msg);
+static bool payloadSizeOk(long long sz);
+
+static bool dirExists(const std::string& p)
+{
+    DIR* d = opendir(p.c_str());
+    if (!d) return false;
+    closedir(d);
+    return true;
+}
+
+// 收集可清理的残留：dl 目录下所有文件 + cache 下 .part/.pmtmp
+static void collectCleanables(const std::string& dir, bool wholeDir, std::vector<std::string>* out, unsigned long long* bytes)
+{
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    struct dirent* e;
+    while ((e = readdir(d)) != nullptr) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        std::string p = dir + "/" + e->d_name;
+        struct stat st;
+        if (stat(p.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) { collectCleanables(p, wholeDir, out, bytes); continue; }
+        bool take = wholeDir || endsWith(e->d_name, ".part") || endsWith(e->d_name, ".pmtmp");
+        if (!take) continue;
+        if (out) out->push_back(p);
+        if (bytes) *bytes += (unsigned long long)(st.st_size > 0 ? st.st_size : 0);
+    }
+    closedir(d);
+}
+
+static void cleanLeftoverFiles(int* removed, unsigned long long* freed)
+{
+    std::vector<std::string> fl;
+    unsigned long long bytes = 0;
+    std::string base = std::string(ROOT) + "/switch/PluginManager";
+    collectCleanables(base + "/dl", true, &fl, &bytes);
+    collectCleanables(base + "/cache", false, &fl, &bytes);
+    int n = 0;
+    for (size_t i = 0; i < fl.size(); i++) {
+        if (remove(fl[i].c_str()) == 0) n++;
+    }
+    if (removed) *removed = n;
+    if (freed) *freed = bytes;
+}
+
+static std::string backupCrashReports(int* moved)
+{
+    int n = 0;
+    std::string R = ROOT;
+    std::string bakRoot = R + "/switch/PluginManager/backup/crash";
+    for (size_t i = 0; i < g_crash.size(); i++) {
+        std::string rel = g_crash[i];
+        if (rel.compare(0, R.size(), R) == 0) rel = rel.substr(R.size());
+        while (!rel.empty() && rel[0] == '/') rel = rel.substr(1);
+        if (rel.empty()) continue;
+        std::string dst = bakRoot + "/" + rel;
+        if (!backupExisting(g_crash[i], bakRoot, rel)) continue;
+        if (remove(g_crash[i].c_str()) == 0) n++;
+    }
+    if (moved) *moved = n;
+    return bakRoot;
+}
+
+// 下载 Atmosphere 最新 release 的指定资产到 dl/，返回本地路径与 tag
+static bool fixFetchAtmosAsset(bool wantZip, NetCallbacks* cb, std::string* localPath, std::string* tagOut, int* code, std::string* err)
+{
+    ReleaseInfo ri;
+    if (!netFetchLatest("Atmosphere-NX/Atmosphere", &ri, cb)) {
+        if (g_job.cancel.load() || ri.err == "cancelled") { *err = "cancelled"; *code = -1; return false; }
+        *err = ri.err.empty() ? std::string("atmosphere release failed") : ri.err;
+        *code = 1;
+        return false;
+    }
+    if (tagOut) *tagOut = netCleanTag(ri.tag);
+    AssetInfo pick;
+    bool found = false;
+    for (size_t i = 0; i < ri.assets.size() && !found; i++) {
+        std::string n = toLower(ri.assets[i].name);
+        if (wantZip) {
+            if (!endsWith(n, ".zip") || n.find("source") != std::string::npos) continue;
+            if (n.find("atmosphere") != std::string::npos) { pick = ri.assets[i]; found = true; }
+        } else {
+            if (n == "fusee.bin" || endsWith(n, "/fusee.bin") || endsWith(n, "-fusee.bin")) { pick = ri.assets[i]; found = true; }
+        }
+    }
+    if (!found) { *err = wantZip ? "atmosphere zip asset not found" : "fusee.bin asset not found"; *code = 2; return false; }
+
+    std::string dl = std::string(ROOT) + "/switch/PluginManager/dl";
+    mkdirP(dl);
+    std::string path = dl + "/" + (wantZip ? std::string("atmo_fix_") : std::string("fusee_fix_")) + pick.name;
+    g_job.assetName = pick.name;
+    g_job.assetUrl = pick.url;
+    g_job.dlSize = pick.size;
+    g_job.now.store(0);
+    g_job.total.store((size_t)pick.size);
+    g_job.phase.store(BG_DOWNLOAD, std::memory_order_release);
+    std::string srcLine, derr;
+    if (!netDownload(pick.url, path, pick.size, cb, &srcLine, &derr)) {
+        if (g_job.cancel.load() || derr == "cancelled") { *err = "cancelled"; *code = -1; return false; }
+        *err = derr.empty() ? std::string("download failed") : derr;
+        *code = 0;
+        return false;
+    }
+    g_job.source = srcLine;
+    g_job.phase.store(BG_FIX, std::memory_order_release);
+    *localPath = path;
+    return true;
+}
+
+// 一键修复的后台 worker（结果写入 g_job.installMsg）
+static void runFixJob()
+{
+    int act = g_job.fixAct;
+    std::string err;
+    int code = 0;
+    std::string detail;
+    bool ok = false;
+    std::string R = ROOT;
+    std::string bakBase = R + "/switch/PluginManager/backup/atmo_fix";
+    if ((act == FIX_HBL || act == FIX_FUSEE) && !netInit()) { jobFail(0, "network init failed"); return; }
+
+    NetCallbacks cb;
+    cb.progress = jobProgressCb;
+    cb.cancelled = jobCancelCb;
+    cb.route = jobRouteCb;
+    cb.user = nullptr;
+
+    if (act == FIX_HBL) {
+        std::string zip, tag;
+        if (!fixFetchAtmosAsset(true, &cb, &zip, &tag, &code, &err)) { jobFail(code, err); return; }
+        g_job.ver = tag;
+        std::string bakRoot = bakBase + "/hbl";
+        std::vector<std::string> only;
+        only.push_back("atmosphere/hbl.nsp");
+        only.push_back("hbmenu.nro");
+        UnzipResult ur;
+        ok = zipExtract(zip, R, &ur, bakRoot, &only);
+        remove(zip.c_str());
+        if (!ok) { err = ur.err.empty() ? std::string("unzip hbl failed") : ur.err; jobFail(0, err); return; }
+        if (!fileExists(R + "/atmosphere/hbl.nsp") || !fileExists(R + "/hbmenu.nro")) {
+            jobFail(0, "hbl.nsp/hbmenu.nro missing in release");
+            return;
+        }
+        detail = "hbl.nsp + hbmenu.nro (" + tag + ", backup: backup/atmo_fix/hbl)";
+    } else if (act == FIX_FUSEE) {
+        std::string bin, tag;
+        if (!fixFetchAtmosAsset(false, &cb, &bin, &tag, &code, &err)) { jobFail(code, err); return; }
+        g_job.ver = tag;
+        std::string dstDir = R + "/bootloader/payloads";
+        mkdirP(dstDir);
+        std::string dst = dstDir + "/fusee.bin";
+        std::string rel = "bootloader/payloads/fusee.bin";
+        if (!backupExisting(dst, bakBase + "/fusee", rel)) { remove(bin.c_str()); jobFail(0, "backup fusee failed"); return; }
+        ok = copyFileAtomic(bin, dst);
+        remove(bin.c_str());
+        if (!ok) { jobFail(0, "replace fusee.bin failed"); return; }
+        detail = "fusee.bin (" + tag + ", backup: backup/atmo_fix/fusee)";
+    } else if (act == FIX_PATCH) {
+        g_job.phase.store(BG_FIX, std::memory_order_release);
+        int di = dbFind("420000000000000B");
+        Item* sysp = (di >= 0) ? installedByDb(di) : nullptr;
+        if (!sysp) { jobFail(0, "sys-patch not installed"); return; }
+        std::string src = R + "/atmosphere/exefs_patches";
+        if (!dirExists(src)) { jobFail(0, "exefs_patches not found"); return; }
+        std::string bakDir = R + "/switch/PluginManager/backup/atmo_fix";
+        mkdirP(bakDir);
+        char sfx[32];
+        snprintf(sfx, sizeof(sfx), "_%ld", (long)time(nullptr));
+        std::string dst = bakDir + "/exefs_patches" + sfx;
+        if (rename(src.c_str(), dst.c_str()) != 0) { jobFail(0, "move exefs_patches to backup failed"); return; }
+        detail = "exefs_patches -> backup/atmo_fix/exefs_patches" + std::string(sfx);
+    } else if (act == FIX_CLEAN) {
+        g_job.phase.store(BG_FIX, std::memory_order_release);
+        int n = 0;
+        unsigned long long freed = 0;
+        cleanLeftoverFiles(&n, &freed);
+        detail = "freed " + fmtKB(freed) + " (" + std::to_string(n) + " files)";
+    } else if (act == FIX_BOOT) {
+        g_job.phase.store(BG_FIX, std::memory_order_release);
+        if (!preparePayloadFile(&err)) { jobFail(0, err.empty() ? std::string("prepare payload failed") : err); return; }
+        detail = "reboot_payload.bin + bootwait=15";
+    } else if (act == FIX_CRASH) {
+        g_job.phase.store(BG_FIX, std::memory_order_release);
+        int moved = 0;
+        backupCrashReports(&moved);
+        if (moved <= 0) { jobFail(0, "no crash report backed up"); return; }
+        detail = std::to_string(moved) + " reports -> backup/crash";
+    } else {
+        jobFail(0, "unknown fix action");
+        return;
+    }
+    g_job.installMsg = detail;
+    g_job.phase.store(BG_DONE_OK, std::memory_order_release);
+}
+
+// ------------------------------------------------------------------ 后台任务线程
+static bool jobCancelCb(void* user)
+{
+    (void)user;
+    return g_job.cancel.load(std::memory_order_acquire);
+}
+
+static bool jobProgressCb(size_t now, size_t total, void* user)
+{
+    (void)user;
+    if (g_job.cancel.load(std::memory_order_acquire)) return false;
+    g_job.now.store(now, std::memory_order_relaxed);
+    if (total > 0) g_job.total.store(total, std::memory_order_relaxed);
+    return true;
+}
+
+static void jobRouteCb(const char* name, void* user)
+{
+    (void)user;
+    if (!name || !*name) return;
+    int cur = g_job.routeIdx.load(std::memory_order_relaxed);
+    int next = (cur == 0) ? 1 : 0;
+    snprintf(g_job.routeBuf[next], sizeof(g_job.routeBuf[next]), "%s", name);
+    g_job.routeIdx.store(next, std::memory_order_release);
+}
+
+static void jobFail(int code, const std::string& msg)
+{
+    g_job.errCode = code;
+    g_job.err = msg;
+    g_job.phase.store(BG_DONE_FAIL, std::memory_order_release);
+}
+
+static void jobEntry(void* arg)
+{
+    (void)arg;
+    if (g_job.jobKind == JOB_FIX) { runFixJob(); return; }
+    int di = g_job.dbIndex;
+    if (di < 0 || di >= kDbCount) { jobFail(0, "bad index"); return; }
+    const DbEntry& e = kDb[di];
+    NetCallbacks cb;
+    cb.progress = jobProgressCb;
+    cb.cancelled = jobCancelCb;
+    cb.route = jobRouteCb;
+    cb.user = nullptr;
+
+    std::string filePath = g_job.dlPath;
+    std::string assetName = g_job.assetName;
+
+    if (!g_job.fromCache) {
+        if (g_job.cancel.load(std::memory_order_acquire)) { g_job.phase.store(BG_IDLE); return; }
+        ReleaseInfo ri;
+        if (!netFetchLatest(e.repo, &ri, &cb)) {
+            if (g_job.cancel.load() || ri.err == "cancelled") { g_job.phase.store(BG_IDLE); return; }
+            jobFail(1, ri.err.empty() ? std::string("network failed") : ri.err);
+            return;
+        }
+        g_job.ver = ri.tag.empty() ? (e.latest ? std::string(e.latest) : std::string()) : ri.tag;
+        g_job.source = ri.source;
+
+        AssetInfo a;
+        if (!pickAsset(e, ri, &a)) { jobFail(2, "no asset"); return; }
+        g_job.assetName = a.name;
+        g_job.assetUrl = a.url;
+        assetName = a.name;
+
+        std::string dir = cacheDirOf(di);
+        std::string path = dir + "/" + a.name;
+        bool cachedOk = false;
+        if (fileExists(path)) {
+            long long sz = fileSize(path);
+            if (sz > 0 && (a.size == 0 || (unsigned long long)sz == a.size)) cachedOk = true;
+            else remove(path.c_str());
+        }
+        filePath = path;
+        g_job.dlPath = path;
+
+        if (!cachedOk) {
+            g_job.now.store(0);
+            g_job.total.store((size_t)a.size);
+            g_job.phase.store(BG_DOWNLOAD, std::memory_order_release);
+            std::string srcLine, derr;
+            if (!netDownload(a.url, path, a.size, &cb, &srcLine, &derr)) {
+                if (g_job.cancel.load() || derr == "cancelled") {
+                    remove((path + ".part").c_str());
+                    g_job.phase.store(BG_IDLE);
+                    return;
+                }
+                jobFail(0, derr.empty() ? std::string("download failed") : derr);
+                return;
+            }
+            g_job.source = srcLine;
+            long long sz = fileSize(path);
+            g_job.dlSize = sz > 0 ? (unsigned long long)sz : a.size;
+        } else {
+            long long sz = fileSize(path);
+            g_job.dlSize = sz > 0 ? (unsigned long long)sz : a.size;
+        }
+
+        writeCacheMeta(di, a.name, g_job.ver, g_job.dlSize, g_job.source);
+        g_job.now.store((size_t)g_job.dlSize);
+        if (g_job.total.load() == 0 || g_job.total.load() > (size_t)g_job.dlSize)
+            g_job.total.store((size_t)g_job.dlSize);
+        g_job.phase.store(BG_WAIT, std::memory_order_release);
+
+        // 等待主线程决定：1=安装 2=稍后；cancel 则保留已下载缓存直接退出
+        while (!g_job.cancel.load(std::memory_order_acquire) &&
+               g_job.decide.load(std::memory_order_acquire) == 0) {
+            svcSleepThread(50000000LL);   // 50ms
+        }
+        if (g_job.cancel.load(std::memory_order_acquire) ||
+            g_job.decide.load(std::memory_order_acquire) != 1) {
+            g_job.phase.store(BG_IDLE, std::memory_order_release);
+            return;
+        }
+    } else {
+        if (g_job.assetName.empty() || g_job.dlPath.empty()) { jobFail(0, "cache missing"); return; }
+        filePath = g_job.dlPath;
+        assetName = g_job.assetName;
+    }
+
+    g_job.phase.store(BG_INSTALL, std::memory_order_release);
+    g_job.now.store(0);
+    g_job.total.store(0);
+
+    std::string detail;
+    bool ok = installFromFile(di, filePath, assetName, &detail);
+    if (ok) {
+        cleanCache(di);   // 安装成功后删除缓存与 meta（备份由 installFromFile 负责）
+        g_job.installMsg = detail;
+        g_job.phase.store(BG_DONE_OK, std::memory_order_release);
+    } else {
+        jobFail(0, detail.empty() ? std::string("install failed") : detail);
+    }
+}
+
+static void jobReapThread()
+{
+    if (!g_jobThreadRunning) return;
+    threadWaitForExit(&g_jobThread);
+    threadClose(&g_jobThread);
+    g_jobThreadRunning = false;
+}
+
+// 主线程每帧调用：处理状态迁移、回收线程、弹完成框 / toast
+static void pollJob()
+{
+    if (g_jobErrT > 0) g_jobErrT--;
+    if (!g_jobThreadRunning) return;
+    int ph = g_job.phase.load(std::memory_order_acquire);
+    bool isFix = (g_job.jobKind == JOB_FIX);
+    if (ph == BG_WAIT && !isFix && !g_jobDialog) {
+        g_jobDialog = true;
+        g_detailKind = 0;
+        g_confirmReboot = false;
+    }
+    if (ph == BG_DONE_OK) {
+        jobReapThread();
+        g_jobDialog = false;
+        scanCard();
+        std::string msg = isFix ? std::string(L(S_FIX_DONE)) : std::string(L(S_INSTALL_OK));
+        if (!g_job.installMsg.empty()) msg += " (" + g_job.installMsg + ")";
+        toast(msg);
+        g_job.jobKind = JOB_INSTALL;
+        g_job.fixAct = FIX_NONE;
+        g_job.phase.store(BG_IDLE, std::memory_order_release);
+        if (isFix) { runDiag(); g_diagDone = true; }
+    } else if (ph == BG_DONE_FAIL) {
+        jobReapThread();
+        g_jobDialog = false;
+        std::string et = jobErrorText();
+        g_jobErrName = g_job.name;
+        g_jobErrText = et;
+        g_jobErrT = 420;   // 约 7 秒
+        toast(std::string(isFix ? L(S_FIX_FAIL) : L(S_INSTALL_FAIL)) + "  " + g_job.name + ": " + et);
+        g_job.jobKind = JOB_INSTALL;
+        g_job.fixAct = FIX_NONE;
+        g_job.phase.store(BG_IDLE, std::memory_order_release);
+    } else if (ph == BG_IDLE) {
+        jobReapThread();
+        g_jobDialog = false;
+    }
+}
+
+static void startInstallNow(int di, bool fromCache)
+{
+    if (di < 0 || di >= kDbCount) return;
+    const DbEntry& e = kDb[di];
+
+    if (jobIsActive()) {
+        toast(std::string(L(S_BG_BUSY)) + (g_job.name.empty() ? std::string("-") : g_job.name));
+        return;
+    }
+    if (g_jobThreadRunning) {
+        pollJob();   // 回收刚结束的线程
+        if (g_jobThreadRunning) return;
+    }
+
+    CacheInfo ci;
+    if (fromCache) {
+        if (!readCache(di, &ci)) { toast(L(S_NO_CACHE)); return; }
+        g_job.fromCache = true;
+        g_job.assetName = ci.asset;
+        g_job.dlPath = ci.path;
+        g_job.ver = ci.ver;
+        g_job.source = ci.source;
+        g_job.dlSize = ci.size;
+    } else {
+        if (!e.repo || !e.repo[0]) {
+            toast(std::string(L(S_INSTALL_FAIL)) + "  " + e.name + ": " + L(S_NOENTRY));
+            return;
+        }
+        if (!netInit()) { toast(L(S_NETFAIL)); return; }
+        g_job.fromCache = false;
+        g_job.assetName.clear();
+        g_job.dlPath.clear();
+        g_job.ver.clear();
+        g_job.source.clear();
+        g_job.dlSize = 0;
+    }
+
+    g_job.dbIndex = di;
+    g_job.name = e.name ? e.name : "";
+    if (g_job.ver.empty() && e.latest) g_job.ver = e.latest;
+    g_job.err.clear();
+    g_job.errCode = 0;
+    g_job.installMsg.clear();
+    g_job.now.store(0);
+    g_job.total.store(0);
+    g_job.cancel.store(false);
+    g_job.decide.store(0);
+    g_job.routeIdx.store(-1, std::memory_order_release);
+    g_jobDialog = false;
+    g_jobErrT = 0;
+    g_job.phase.store(fromCache ? BG_INSTALL : BG_FETCH, std::memory_order_release);
+
+    // 立刻关闭详情层，主界面恢复可操作
+    g_detailKind = 0;
+    g_confirmReboot = false;
+
+    Result rc = threadCreate(&g_jobThread, jobEntry, nullptr, nullptr, 0x40000, 0x30, -2);
+    if (R_FAILED(rc)) {
+        g_job.phase.store(BG_IDLE);
+        toast(std::string(L(S_INSTALL_FAIL)) + "  " + g_job.name + ": thread create failed");
+        return;
+    }
+    rc = threadStart(&g_jobThread);
+    if (R_FAILED(rc)) {
+        threadClose(&g_jobThread);
+        g_job.phase.store(BG_IDLE);
+        toast(std::string(L(S_INSTALL_FAIL)) + "  " + g_job.name + ": thread start failed");
+        return;
+    }
+    g_jobThreadRunning = true;
+    toast(fromCache ? L(S_INSTALLING) : L(S_BG_STARTED));
+}
+
+// 安装前拦截：不适配 / 注意 / 未验证先弹确认框（默认取消）；明确不适配需用户手动选「仍要下载」二次确认
+static void startInstall(int di, bool fromCache)
+{
+    if (di < 0 || di >= kDbCount) return;
+    if (jobIsActive()) {
+        toast(std::string(L(S_BG_BUSY)) + (g_job.name.empty() ? std::string("-") : g_job.name));
+        return;
+    }
+    CompatStatus st = compatStatusForKey(kDb[di].key);
+    if (st != COMPAT_OK) {
+        g_compatConfirm = true;
+        g_compatSel = 0;             // 默认选中取消
+        g_compatDi = di;
+        g_compatFromCache = fromCache;
+        g_detailKind = 0;
+        return;
+    }
+    startInstallNow(di, fromCache);
+}
+
+static void startFix(int act)
+{
+    if (act == FIX_NONE) return;
+    if (jobIsActive()) {
+        toast(std::string(L(S_BG_BUSY)) + (g_job.name.empty() ? std::string("-") : g_job.name));
+        return;
+    }
+    if (g_jobThreadRunning) {
+        pollJob();
+        if (g_jobThreadRunning) return;
+    }
+    const char* nm = "fix";
+    if (act == FIX_HBL) nm = "hbl.nsp / hbmenu.nro";
+    else if (act == FIX_FUSEE) nm = "fusee.bin";
+    else if (act == FIX_PATCH) nm = "exefs_patches";
+    else if (act == FIX_CLEAN) nm = "dl / cache";
+    else if (act == FIX_BOOT) nm = "reboot_payload.bin";
+    else if (act == FIX_CRASH) nm = "crash reports";
+
+    g_job.jobKind = JOB_FIX;
+    g_job.fixAct = act;
+    g_job.dbIndex = -1;
+    g_job.fromCache = false;
+    g_job.name = nm;
+    g_job.ver.clear();
+    g_job.assetName.clear();
+    g_job.assetUrl.clear();
+    g_job.dlPath.clear();
+    g_job.source.clear();
+    g_job.err.clear();
+    g_job.errCode = 0;
+    g_job.installMsg.clear();
+    g_job.dlSize = 0;
+    g_job.now.store(0);
+    g_job.total.store(0);
+    g_job.cancel.store(false);
+    g_job.decide.store(0);
+    g_job.routeIdx.store(-1, std::memory_order_release);
+    g_jobDialog = false;
+    g_jobErrT = 0;
+    g_job.phase.store(BG_FETCH, std::memory_order_release);
+
+    g_detailKind = 0;
+    g_confirmReboot = false;
+    g_umsDialog = false;
+    g_compatConfirm = false;
+
+    Result rc = threadCreate(&g_jobThread, jobEntry, nullptr, nullptr, 0x40000, 0x30, -2);
+    if (R_FAILED(rc)) {
+        g_job.phase.store(BG_IDLE);
+        g_job.jobKind = JOB_INSTALL;
+        toast(std::string(L(S_FIX_FAIL)) + ": thread create failed");
+        return;
+    }
+    rc = threadStart(&g_jobThread);
+    if (R_FAILED(rc)) {
+        threadClose(&g_jobThread);
+        g_job.phase.store(BG_IDLE);
+        g_job.jobKind = JOB_INSTALL;
+        toast(std::string(L(S_FIX_FAIL)) + ": thread start failed");
+        return;
+    }
+    g_jobThreadRunning = true;
+    toast(L(S_FIX_RUN));
+}
+
+// 退出 / 离开应用：设置 cancel 让 curl 中止，等线程回收（最多等 curl 超时）
+static void cancelJobAndJoin()
+{
+    if (!g_jobThreadRunning) return;
+    g_job.cancel.store(true, std::memory_order_release);
+    g_job.decide.store(2, std::memory_order_release);
+    g_jobDialog = false;
+    jobReapThread();
+    g_job.phase.store(BG_IDLE, std::memory_order_release);
 }
 
 // ------------------------------------------------------------------ 诊断
-static void scanNcaDir(const std::string& dir, int* cnt, long long* bytes, int* zero)
+static void scanNcaDir(const std::string& dir, const std::string& base, int* cnt, long long* bytes, int* zero,
+                       std::vector<std::string>* zeroList)
 {
     DIR* d = opendir(dir.c_str());
     if (!d) return;
@@ -965,11 +1707,18 @@ static void scanNcaDir(const std::string& dir, int* cnt, long long* bytes, int* 
         std::string p = dir + "/" + e->d_name;
         struct stat st;
         if (stat(p.c_str(), &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) { scanNcaDir(p, cnt, bytes, zero); continue; }
+        if (S_ISDIR(st.st_mode)) { scanNcaDir(p, base, cnt, bytes, zero, zeroList); continue; }
         if (!endsWith(e->d_name, ".nca")) continue;
         (*cnt)++;
         *bytes += (long long)st.st_size;
-        if (st.st_size == 0) (*zero)++;
+        if (st.st_size == 0) {
+            (*zero)++;
+            if (zeroList && zeroList->size() < 64) {
+                std::string rel = p;
+                if (p.size() > base.size() + 1 && p.compare(0, base.size(), base) == 0) rel = p.substr(base.size() + 1);
+                zeroList->push_back(rel);
+            }
+        }
     }
     closedir(d);
 }
@@ -985,9 +1734,30 @@ static long newestMTimeIn(const std::string& dir)
     return best;
 }
 
+static bool bootPayloadSourceExists()
+{
+    std::string R = ROOT;
+    const char* names[] = {
+        "/hekate_ctcaer_6.5.6.bin", "/hekate.bin", "/payload.bin",
+        "/bootloader/payloads/hekate.bin", "/bootloader/payloads/hekate_ctcaer_6.5.6.bin",
+        "/payloads/hekate.bin", "/bootloader/update.bin"
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (payloadSizeOk(fileSize(R + names[i]))) return true;
+    }
+    std::vector<std::string> fl = listDir(R + "/");
+    for (size_t i = 0; i < fl.size(); i++) {
+        std::string f = toLower(fl[i]);
+        if (f.size() > 7 && f.compare(0, 6, "hekate") == 0 && endsWith(f, ".bin") &&
+            payloadSizeOk(fileSize(R + "/" + fl[i]))) return true;
+    }
+    return false;
+}
+
 static void runDiag()
 {
     g_diag.clear();
+    g_zeroNcas.clear();
     std::string R = ROOT;
 
     long p3  = fileMTime(R + "/atmosphere/package3");
@@ -995,35 +1765,39 @@ static void runDiag()
     long hbl = fileMTime(R + "/atmosphere/hbl.nsp");
     long hbm = fileMTime(R + "/hbmenu.nro");
 
+    std::vector<std::string> cleanList;
+
     // 1 主包
     {
-        Diag d; d.title = S_D_PKG; d.advice = -1;
-        if (p3 <= 0) { d.level = 2; d.detail = "atmosphere/package3 缺失"; }
+        Diag d; d.title = S_D_PKG; d.advice = -1; d.fix = FIX_NONE;
+        if (p3 <= 0) { d.level = 2; d.detail = "atmosphere/package3 缺失"; d.advice = S_A_PKG; }
         else { d.level = 0; d.detail = "package3  " + fmtDate(p3) + "   固件 " + g_fw; }
         g_diag.push_back(d);
     }
 
     // 2 fusee.bin
     {
-        Diag d; d.title = S_D_FUSEE; d.advice = -1;
+        Diag d; d.title = S_D_FUSEE; d.advice = -1; d.fix = FIX_NONE;
         long diff = (fus > 0 && p3 > 0) ? labs(fus - p3) / 86400 : 0;
-        if (fus <= 0) { d.level = 1; d.detail = "bootloader/payloads/fusee.bin 缺失"; d.advice = S_A_FUSEE; }
-        else if (diff > 7) {
+        if (fus <= 0) {
+            d.level = 1; d.detail = "bootloader/payloads/fusee.bin 缺失";
+            d.advice = S_A_FUSEE; d.fix = FIX_FUSEE;
+        } else if (diff > 7) {
             d.level = 1;
             char b[160];
             snprintf(b, sizeof(b), "fusee %s   主包 %s   差 %ld 天", fmtDate(fus).c_str(), fmtDate(p3).c_str(), diff);
-            d.detail = b; d.advice = S_A_FUSEE;
+            d.detail = b; d.advice = S_A_FUSEE; d.fix = FIX_FUSEE;
         } else { d.level = 0; d.detail = "fusee " + fmtDate(fus); }
         g_diag.push_back(d);
     }
 
     // 3 hbl.nsp / hbmenu.nro
     {
-        Diag d; d.title = S_D_HBL; d.advice = -1;
+        Diag d; d.title = S_D_HBL; d.advice = -1; d.fix = FIX_NONE;
         if (hbl <= 0 || hbm <= 0) {
             d.level = 2;
             d.detail = "hbl.nsp " + fmtDate(hbl) + "   hbmenu.nro " + fmtDate(hbm);
-            d.advice = S_A_HBL;
+            d.advice = S_A_HBL; d.fix = FIX_HBL;
         } else {
             long oldest = hbl < hbm ? hbl : hbm;
             long days = p3 > 0 ? (p3 - oldest) / 86400 : 0;
@@ -1031,7 +1805,7 @@ static void runDiag()
                 d.level = 2;
                 char b[192];
                 snprintf(b, sizeof(b), "hbl.nsp %s   hbmenu.nro %s   比主包旧 %ld 天", fmtDate(hbl).c_str(), fmtDate(hbm).c_str(), days);
-                d.detail = b; d.advice = S_A_HBL;
+                d.detail = b; d.advice = S_A_HBL; d.fix = FIX_HBL;
             } else {
                 d.level = 0;
                 d.detail = "hbl.nsp " + fmtDate(hbl) + "   hbmenu.nro " + fmtDate(hbm) + "   与主包同代";
@@ -1040,10 +1814,12 @@ static void runDiag()
         g_diag.push_back(d);
     }
 
-    // 4 exefs_patches
+    // 4 exefs_patches（仅当已装 sys-patch 时才给「一键停用旧补丁目录」按钮，否则只给搜索提示）
     {
-        Diag d; d.title = S_D_PATCH; d.advice = -1;
+        Diag d; d.title = S_D_PATCH; d.advice = -1; d.fix = FIX_NONE;
         long np = newestMTimeIn(R + "/atmosphere/exefs_patches");
+        int sysDi = dbFind("420000000000000B");
+        Item* sysp = (sysDi >= 0) ? installedByDb(sysDi) : nullptr;
         if (np <= 0) { d.level = 1; d.detail = "atmosphere/exefs_patches 目录缺失或为空"; d.advice = S_A_PATCH; }
         else if (p3 > 0 && (p3 - np) / 86400 > 60) {
             d.level = 1;
@@ -1051,12 +1827,46 @@ static void runDiag()
             snprintf(b, sizeof(b), "补丁 %s   比主包旧 %ld 天", fmtDate(np).c_str(), (p3 - np) / 86400);
             d.detail = b; d.advice = S_A_PATCH;
         } else { d.level = 0; d.detail = "补丁日期 " + fmtDate(np); }
+        if (d.advice == S_A_PATCH) {
+            if (sysp) {
+                d.fix = FIX_PATCH;
+                if (dirExists(R + "/atmosphere/exefs_patches")) { }
+                else d.fix = FIX_NONE;   // 目录本身不存在则无可停用项，只给提示
+            }
+        }
         g_diag.push_back(d);
     }
 
-    // 5 系统模块
+    // 5 引导准备：reboot_payload.bin + bootwait=15
     {
-        Diag d; d.title = S_D_MODS; d.advice = -1;
+        Diag d; d.title = S_D_BOOT; d.advice = -1; d.fix = FIX_NONE;
+        long long psz = fileSize(R + "/atmosphere/reboot_payload.bin");
+        std::string ini = readFileSmall(R + "/bootloader/hekate_ipl.ini", 16384);
+        std::string bw = iniValue(ini, "bootwait");
+        bool payloadOk = payloadSizeOk(psz);
+        bool waitOk = (bw == "15");
+        if (payloadOk && waitOk) {
+            d.level = 0;
+            d.detail = "reboot_payload.bin " + fmtDate(fileMTime(R + "/atmosphere/reboot_payload.bin")) + "   bootwait=15";
+        } else {
+            d.level = 1;
+            std::string det;
+            if (!payloadOk) det = "atmosphere/reboot_payload.bin 缺失或大小异常";
+            else det = "bootloader/hekate_ipl.ini bootwait=" + (bw.empty() ? std::string("(未设置)") : bw);
+            if (!payloadOk && !waitOk) det += "；bootwait=" + (bw.empty() ? std::string("(未设置)") : bw);
+            d.detail = det;
+            d.advice = S_A_BOOT;
+            if (bootPayloadSourceExists()) d.fix = FIX_BOOT;
+            else d.extra = (g_lang == LNG_EN) ? "No hekate payload found on the SD root (hekate*.bin / payload.bin); copy one first."
+                           : (g_lang == LNG_RU) ? "На SD нет payload hekate (hekate*.bin / payload.bin); сначала скопируйте его."
+                                                : "SD 根目录未找到可用的 hekate payload（hekate*.bin / payload.bin），请先拷入一个。";
+        }
+        g_diag.push_back(d);
+    }
+
+    // 6 系统模块
+    {
+        Diag d; d.title = S_D_MODS; d.advice = -1; d.fix = FIX_NONE;
         int on = 0, off = 0;
         for (size_t i = 0; i < g_inst.size(); i++) {
             if (g_inst[i].kind != KIND_SYS) continue;
@@ -1069,9 +1879,9 @@ static void runDiag()
         g_diag.push_back(d);
     }
 
-    // 6 NCA（依次探测 emuMMC SD00/SD01/SD02，最后退回真实 NAND）
+    // 7 NCA（依次探测 emuMMC SD00/SD01/SD02，最后退回真实 NAND）
     {
-        Diag d; d.title = S_D_NCA; d.advice = -1;
+        Diag d; d.title = S_D_NCA; d.advice = -1; d.fix = FIX_NONE;
         std::string base;
         const char* emus[3] = { "/emuMMC/SD00", "/emuMMC/SD01", "/emuMMC/SD02" };
         for (int i = 0; i < 3; i++) {
@@ -1083,7 +1893,7 @@ static void runDiag()
         if (base.empty()) base = R + "/Nintendo/Contents/registered";
         int cnt = 0, zero = 0;
         long long bytes = 0;
-        scanNcaDir(base, &cnt, &bytes, &zero);
+        scanNcaDir(base, base, &cnt, &bytes, &zero, &g_zeroNcas);
         if (cnt == 0) {
             d.level = 1;
             d.detail = "未找到 " + base.substr(5) + "（emuMMC 未挂载？）";
@@ -1091,30 +1901,56 @@ static void runDiag()
             char b[192];
             snprintf(b, sizeof(b), "%d 个 NCA   共 %.1f GB   0 字节 %d 个", cnt, (double)bytes / 1073741824.0, zero);
             d.detail = b;
-            if (zero > 0) { d.level = 2; d.advice = S_A_NCA; }
-            else d.level = 0;
+            if (zero > 0) {
+                d.level = 2; d.advice = S_A_NCA;
+                std::string lst = (g_lang == LNG_EN) ? "Affected files:\n" : (g_lang == LNG_RU) ? "Затронутые файлы:\n" : "受影响文件：\n";
+                for (size_t i = 0; i < g_zeroNcas.size() && i < 6; i++) lst += "  " + g_zeroNcas[i] + "\n";
+                if (g_zeroNcas.size() > 6) lst += "  ...\n";
+                d.extra = lst;
+            } else d.level = 0;
         }
         g_diag.push_back(d);
     }
 
-    // 7 剩余空间
+    // 8 剩余空间（同时收集可清理残留清单）
     {
-        Diag d; d.title = S_D_FREE; d.advice = -1;
+        Diag d; d.title = S_D_FREE; d.advice = -1; d.fix = FIX_NONE;
+        unsigned long long cleanBytes = 0;
+        std::string pbase = std::string(ROOT) + "/switch/PluginManager";
+        collectCleanables(pbase + "/dl", true, &cleanList, &cleanBytes);
+        collectCleanables(pbase + "/cache", false, &cleanList, &cleanBytes);
         struct statvfs sv;
         if (statvfs((R + "/").c_str(), &sv) == 0 && sv.f_blocks > 0) {
             double totalGb = (double)sv.f_blocks * (double)sv.f_frsize / 1073741824.0;
             double freeGb  = (double)sv.f_bavail * (double)sv.f_frsize / 1073741824.0;
-            char b[128];
-            snprintf(b, sizeof(b), "剩余 %.1f GB / 总 %.1f GB", freeGb, totalGb);
+            char b[160];
+            snprintf(b, sizeof(b), "剩余 %.1f GB / 总 %.1f GB   可清理 %d 项 (%s)", freeGb, totalGb,
+                     (int)cleanList.size(), fmtKB(cleanBytes).c_str());
             d.detail = b;
-            if (freeGb < 2.0) { d.level = 1; d.advice = S_A_FREE; } else d.level = 0;
+            if (freeGb < 2.0) {
+                d.level = 1; d.advice = S_A_FREE;
+                if (!cleanList.empty()) d.fix = FIX_CLEAN;
+            } else d.level = 0;
+            if (!cleanList.empty()) {
+                std::string lst = (g_lang == LNG_EN) ? "Cleanable leftovers (X cleans them):\n"
+                                 : (g_lang == LNG_RU) ? "Что можно очистить (X очистит):\n" : "可清理项（按 X 一键清理）：\n";
+                for (size_t i = 0; i < cleanList.size() && i < 6; i++) {
+                    std::string rel = cleanList[i];
+                    if (rel.compare(0, pbase.size(), pbase) == 0) rel = "switch/PluginManager" + rel.substr(pbase.size());
+                    lst += "  " + rel + "\n";
+                }
+                if (cleanList.size() > 6) lst += "  ...\n";
+                d.extra = lst;
+                // 让 0 字节 NCA 项也共享同一清理按钮
+                for (size_t i = 0; i < g_diag.size(); i++) if (g_diag[i].title == S_D_NCA && g_diag[i].advice == S_A_NCA) g_diag[i].fix = FIX_CLEAN;
+            }
         } else { d.level = 1; d.detail = "读取 SD 卡剩余空间失败"; }
         g_diag.push_back(d);
     }
 
-    // 8 DNS
+    // 9 DNS
     {
-        Diag d; d.title = S_D_DNS; d.advice = -1;
+        Diag d; d.title = S_D_DNS; d.advice = -1; d.fix = FIX_NONE;
         const char* paths[2] = { "/atmosphere/logs/dns_mitm_startup.log", "/atmosphere/dns_mitm_startup.log" };
         int rules = -1;
         for (int i = 0; i < 2 && rules < 0; i++) {
@@ -1134,17 +1970,59 @@ static void runDiag()
         g_diag.push_back(d);
     }
 
-    // 9 崩溃报告
+    // 10 崩溃报告
     {
-        Diag d; d.title = S_D_CRASH; d.advice = -1;
+        Diag d; d.title = S_D_CRASH; d.advice = -1; d.fix = FIX_NONE;
         char b[64];
         snprintf(b, sizeof(b), "%d 份报告", (int)g_crash.size());
         d.detail = b;
         d.level = g_crash.empty() ? 0 : 1;
+        if (!g_crash.empty()) {
+            d.fix = FIX_CRASH;
+            std::string lst;
+            for (size_t i = 0; i < g_crash.size() && i < 6; i++) {
+                std::string fn = g_crash[i];
+                size_t sl = fn.find_last_of('/');
+                if (sl != std::string::npos) fn = fn.substr(sl + 1);
+                lst += "  " + fn + "\n";
+            }
+            d.extra = lst;
+        }
         g_diag.push_back(d);
     }
 
-    // 10 错误码对照
+    // 11 插件固件适配（已安装但不适配 / 需注意）
+    {
+        Diag d; d.title = S_D_COMPAT; d.advice = -1; d.fix = FIX_NONE;
+        std::string bad, note, unk;
+        int nBad = 0, nNote = 0, nUnk = 0;
+        for (size_t i = 0; i < g_inst.size(); i++) {
+            if (g_inst[i].db < 0) continue;
+            CompatStatus st = compatStatusForKey(kDb[g_inst[i].db].key);
+            std::string nm = kDb[g_inst[i].db].name;
+            if (st == COMPAT_BAD) { if (nBad++) bad += ", "; bad += nm; }
+            else if (st == COMPAT_NOTE) { if (nNote++) note += ", "; note += nm; }
+            else if (st == COMPAT_UNKNOWN) { if (nUnk++) unk += ", "; unk += nm; }
+        }
+        if (nBad > 0) {
+            d.level = 2;
+            d.detail = std::string((g_lang == LNG_EN) ? "Unsupported on firmware " : (g_lang == LNG_RU) ? "Не подходят для прошивки " : "不适配当前固件 ") + g_fw + ": " + bad;
+            d.advice = S_A_COMPAT;
+        } else if (nNote > 0) {
+            d.level = 1;
+            d.detail = std::string((g_lang == LNG_EN) ? "Caution on firmware " : (g_lang == LNG_RU) ? "Внимание для прошивки " : "需注意（当前固件 ") + g_fw + "): " + note;
+        } else {
+            d.level = 0;
+            d.detail = std::string((g_lang == LNG_EN) ? "Installed plugins fit firmware " : (g_lang == LNG_RU) ? "Установленные плагины подходят к " : "已安装插件适配固件 ") + g_fw;
+        }
+        if (nNote > 0 && nBad > 0) d.extra += std::string(L(S_COMPAT_NOTE)) + ": " + note + "\n";
+        if (nUnk > 0) {
+            d.extra += std::string((g_lang == LNG_EN) ? "Unverified (no declared range): " : (g_lang == LNG_RU) ? "Не проверены (диапазон не заявлен): " : "未验证（未声明范围）: ") + unk;
+        }
+        g_diag.push_back(d);
+    }
+
+    // 12 错误码对照
     {
         Diag d; d.title = S_D_ERR; d.advice = S_A_ERRTABLE; d.isErrtable = true;
         d.level = 3;   // 参考项（非检测结论）
@@ -1228,6 +2106,24 @@ static void drawFooter()
     fillRect(0, y, SCR_W, FOOT_H, C_BG);
     fillRect(0, y, SCR_W, 1, C_LINE);
 
+    if (g_umsDialog) {
+        const char* t = L(S_FIXTXT_HINT);
+        drawT((SCR_W - textW(t)) / 2, y + 14, t, C_DIM);
+        return;
+    }
+    if (g_jobDialog) {
+        const char* t = L(S_DL_HINT_JOBDLG);
+        drawT((SCR_W - textW(t)) / 2, y + 14, t, C_DIM);
+        return;
+    }
+    if (g_compatConfirm) {
+        const char* t = (g_lang == LNG_ZH) ? "←→ 选择   A 确认   B 取消"
+                      : (g_lang == LNG_EN) ? "←→ select   A confirm   B cancel"
+                                           : "←→ выбор   A подтвердить   B отмена";
+        drawT((SCR_W - textW(t)) / 2, y + 14, t, C_DIM);
+        return;
+    }
+
     if (g_confirmReboot) {
         const char* t = (g_lang == LNG_ZH) ? "←→ 选择   A 确认   B 取消"
                       : (g_lang == LNG_EN) ? "←→ select   A confirm   B cancel"
@@ -1245,11 +2141,16 @@ static void drawFooter()
         return;
     }
     if (g_detailKind == 2) {
-        HintSpec hs[2]; int n = 0;
+        HintSpec hs[3]; int n = 0;
         hs[n++] = { "B", L(S_BACK), HOT_BACK, 0 };
         if (g_detailIdx >= 0 && g_detailIdx < (int)g_rec.size()) {
-            const DbEntry& e = kDb[g_rec[g_detailIdx]];
-            if (e.repo && e.repo[0]) hs[n++] = { "A", L(S_INSTALL), HOT_INSTALL, 0 };
+            int di = g_rec[g_detailIdx];
+            const DbEntry& e = kDb[di];
+            CacheInfo ci;
+            bool cached = readCache(di, &ci);
+            if (cached) hs[n++] = { "X", L(S_DL_CLEAN_CACHE), HOT_CLEAN_CACHE, 0 };
+            if (e.repo && e.repo[0])
+                hs[n++] = { "A", cached ? L(S_DL_INSTALL_CACHE) : L(S_INSTALL), HOT_INSTALL, 0 };
         }
         drawKeyHints(hs, n, y + 12);
         return;
@@ -1263,11 +2164,13 @@ static void drawFooter()
         return;
     }
     if (g_detailKind == 4) {
-        HintSpec hs[2]; int n = 0;
+        HintSpec hs[3]; int n = 0;
         hs[n++] = { "B", L(S_BACK), HOT_BACK, 0 };
         if (g_detailIdx >= 0 && g_detailIdx < (int)g_diag.size() &&
             g_diag[g_detailIdx].title == S_D_CRASH && !g_crash.empty())
             hs[n++] = { "A", L(S_CRASH_VIEW), HOT_CRASH_VIEW, 0 };
+        if (g_detailIdx >= 0 && g_detailIdx < (int)g_diag.size() && g_diag[g_detailIdx].fix != FIX_NONE)
+            hs[n++] = { "X", L(S_FIX_HINT), HOT_DIAG_FIX, 0 };
         drawKeyHints(hs, n, y + 12);
         return;
     }
@@ -1286,7 +2189,7 @@ static void drawFooter()
 static void drawToast()
 {
     if (g_toastT <= 0 || g_toast.empty()) return;
-    int y = SCR_H - FOOT_H - 84;
+    int y = SCR_H - FOOT_H - (jobBarState() ? 148 : 84);
     int maxw = 1100;
     int tw = textW(g_toast);
     if (tw <= maxw) {
@@ -1337,7 +2240,7 @@ static void listArea(int& x, int& y, int& w, int& h)
     x = SIDE_W + 22;
     y = HEAD_H + 14;
     w = SCR_W - SIDE_W - 44;
-    h = SCR_H - FOOT_H - y - 14;
+    h = SCR_H - FOOT_H - y - 14 - (jobBarState() ? 74 : 0);
 }
 
 static int visibleRows(int h)
@@ -1414,22 +2317,30 @@ static void drawInstalled()
 
         std::string vt = verdictText(it.verdict);
         std::string lv = std::string(L(S_LATEST)) + " " + (it.vLatest.empty() ? std::string("-") : it.vLatest);
+        CompatStatus cst = COMPAT_UNKNOWN;
+        bool hasCompat = (it.db >= 0);
+        if (hasCompat) cst = compatStatusForKey(kDb[it.db].key);
+        const char* ct = compatText(cst);
         int vw = pillWidth(vt.c_str());
+        int cw = hasCompat ? pillWidth(ct) : 0;
+        int cgap = hasCompat ? 8 : 0;
         int lw = textW(lv);
-        int blockW = std::max(vw, lw);
+        int blockW = std::max(vw + cgap + cw, lw);
         int vx = x + rw - 16 - vw;
+        int cx = vx - cgap - cw;
         int lx = x + rw - 16 - lw;
         int textMax = (x + rw - 16 - blockW - 14) - (x + 92);
 
-        drawFit(x + 92, ry + 8, textMax, it.name, C_HEAD, true);
+        drawFit(x + 92, ry + 8, textMax, it.name, cst == COMPAT_BAD ? C_DANGER : C_HEAD, true);
 
         std::string sub = it.sub;
         if (it.kind == KIND_SYS) sub += std::string("  ·  ") + (it.enabled ? L(S_ON) : L(S_OFF));
         if (!it.verLocal.empty()) sub += std::string("  ·  ") + L(S_LOCAL) + " " + it.verLocal;
-        uint32_t subCol = (it.kind == KIND_SYS && !it.enabled) ? C_WARN : C_TEXT;
+        uint32_t subCol = (cst == COMPAT_BAD) ? C_DANGER : ((it.kind == KIND_SYS && !it.enabled) ? C_WARN : C_TEXT);
         drawFit(x + 92, ry + 46, textMax, sub, subCol);
 
         uint32_t vc = verdictColor(it.verdict);
+        if (hasCompat) drawPill(cx, ry + 10, ct, compatColor(cst));
         drawPill(vx, ry + 10, vt.c_str(), vc);
         drawT(lx, ry + 52, lv, C_DIM);
 
@@ -1460,16 +2371,21 @@ static void drawRecommend()
 
         bool inst = installedByDb(g_rec[i]) != nullptr;
         std::string vt = inst ? L(S_INSTALLED) : L(S_NOTINST);
+        CompatStatus cst = compatStatusForKey(e.key);
+        const char* ct = compatText(cst);
         int vw = pillWidth(vt.c_str());
-        int textMax = (x + rw - 16 - vw - 14) - (x + 92);
+        int cw = pillWidth(ct);
+        int cgap = 8;
+        int textMax = (x + rw - 16 - vw - cgap - cw - 14) - (x + 92);
 
-        drawFit(x + 92, ry + 8, textMax, e.name, C_HEAD, true);
+        drawFit(x + 92, ry + 8, textMax, e.name, cst == COMPAT_BAD ? C_DIM : C_HEAD, true);
 
         std::string sub;
         if (e.essential) sub += std::string(L(S_ESSENTIAL)) + "  ·  ";
         sub += std::string(L(S_LATEST)) + " " + e.latest + "  ·  " + e.date;
         drawFit(x + 92, ry + 46, textMax, sub, C_DIM);
 
+        drawPill(x + rw - 16 - vw - cgap - cw, ry + 10, ct, compatColor(cst));
         drawPill(x + rw - 16 - vw, ry + 10, vt.c_str(), inst ? C_ACCENT : C_DIM);
         addHot(x, ry, rw, ROW_H, HOT_ROW_REC, i);
     }
@@ -1816,23 +2732,67 @@ static void drawAbout()
     roundRect(x + 24, y + 1, w - 48, 4, 2, C_ACCENT);
 
     int innerX = x + 28, innerW = w - 56;
-    int cy = y + 28;
+    int cy = y + 18;
     drawT(innerX, cy, std::string("Plugin Manager ") + PM_VERSION, C_HEAD, true);
-    cy += 46;
+    cy += 36;
 
-    cy = drawWrapped(innerX, cy, innerW, L(S_ABOUT), C_TEXT) + 8;
+    cy = drawWrapped(innerX, cy, innerW, L(S_ABOUT), C_TEXT) + 4;
     fillRect(innerX, cy, innerW, 1, C_LINE);
-    cy += 16;
+    cy += 6;
 
-    cy = drawWrapped(innerX, cy, innerW, L(S_HELP), C_ACCENT) + 14;
+    cy = drawWrapped(innerX, cy, innerW, L(S_HELP), C_ACCENT) + 4;
     fillRect(innerX, cy, innerW, 1, C_LINE);
-    cy += 16;
+    cy += 6;
+
+    NetStatus ns;
+    netGetStatus(&ns);
+    std::string netLine = std::string(L(S_NET_CONFIG)) + "   " + L(S_NET_MIRRORS) + ": " +
+                          (ns.mirrorsEnabled ? L(S_NET_ON) : L(S_NET_OFF)) + "  ·  " +
+                          (ns.directFirst ? L(S_NET_DIRECT_FIRST) : L(S_NET_MIRROR_FIRST));
+    drawFit(innerX, cy, innerW, netLine, C_TEXT);
+    cy += 29;
+    if (ns.mirrorsEnabled && !ns.mirrorList.empty()) {
+        drawFit(innerX, cy, innerW, std::string(L(S_NET_MIRROR_LIST)) + ": " + ns.mirrorList, C_TEXT);
+        cy += 29;
+    }
+    drawFit(innerX, cy, innerW, L(S_NET_CONFIG_PATH), C_DIM);
+    cy += 28;
 
     char b[256];
     snprintf(b, sizeof(b), "%s  %s     %s  %d     %s  %s",
              L(S_FW), g_fw.c_str(), L(S_PLUGINS), (int)g_inst.size(), L(S_DBDATE), DB_DATE);
     drawFit(innerX, cy, innerW, b, C_TEXT);
-    cy += 40;
+    cy += 29;
+
+    // 固件适配摘要：当前固件 + 适配/注意/不适配/未验证计数 + 需要关注的名字
+    int nOk = 0, nNote = 0, nBad = 0, nUnk = 0;
+    std::string badNames, noteNames;
+    for (int i = 0; i < kDbCount; i++) {
+        CompatStatus st = compatStatusForKey(kDb[i].key);
+        if (st == COMPAT_OK) nOk++;
+        else if (st == COMPAT_NOTE) { nNote++; if (!noteNames.empty()) noteNames += ", "; noteNames += kDb[i].name; }
+        else if (st == COMPAT_BAD) { nBad++; if (!badNames.empty()) badNames += ", "; badNames += kDb[i].name; }
+        else nUnk++;
+    }
+    char cb[256];
+    snprintf(cb, sizeof(cb), "%s %s:  %s %d · %s %d · %s %d · %s %d",
+             L(S_COMPAT_SUM), g_fw.c_str(),
+             L(S_COMPAT_OK), nOk, L(S_COMPAT_NOTE), nNote, L(S_COMPAT_BAD), nBad, L(S_COMPAT_UNKNOWN), nUnk);
+    drawFit(innerX, cy, innerW, cb, C_ACCENT);
+    cy += 27;
+    if (!badNames.empty() || !noteNames.empty()) {
+        std::string l = std::string(L(S_COMPAT_BAD)) + ": " + (badNames.empty() ? "-" : badNames) +
+                        "   " + L(S_COMPAT_NOTE) + ": " + (noteNames.empty() ? "-" : noteNames);
+        drawFit(innerX, cy, innerW, l, badNames.empty() ? C_WARN : C_DANGER);
+        cy += 27;
+    }
+    if (!g_appUpdateVer.empty()) {
+        std::string up = std::string(L(S_APP_UPDATE)) + " v" + g_appUpdateVer + ": " + g_appUpdateUrl;
+        drawFit(innerX, cy, innerW, up, C_WARN, true);
+        cy += 28;
+    }
+    drawFit(innerX, cy, innerW, L(S_UPDATE_SRC), C_TEXT);
+    cy += 27;
     drawFit(innerX, cy, innerW, L(S_TOUCH), C_DIM);
 }
 
@@ -1851,7 +2811,7 @@ static void drawItemDetail()
     if (g_detailIdx < 0 || g_detailIdx >= (int)g_inst.size()) { g_detailKind = 0; return; }
     const Item& it = g_inst[g_detailIdx];
 
-    int pw = 1040, ph = 450;
+    int pw = 1040, ph = 570;
     int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2;
     drawPanelBg(x, y, pw, ph, C_ACCENT);
 
@@ -1869,6 +2829,20 @@ static void drawItemDetail()
     snprintf(b, sizeof(b), "%s   %s   (%s)", L(S_LATEST_VER), it.vLatest.empty() ? "-" : it.vLatest.c_str(),
              it.rDate.empty() ? "-" : it.rDate.c_str());
     drawT(x + 32, cy, b, C_TEXT); cy += 38;
+
+    if (it.db >= 0) {
+        const CompatEntry* ce = nullptr;
+        CompatStatus cst = compatStatusForKey(kDb[it.db].key, &ce);
+        std::string rng = compatRangeText(ce);
+        if (rng.empty()) rng = L(S_COMPAT_D_MISSING);
+        std::string line = std::string(L(S_COMPAT_LINE)) + ": " + rng + "  [" + compatText(cst) + "]";
+        drawT(x + 32, cy, line, compatColor(cst)); cy += 36;
+        if (ce && ce->note[g_lang] && ce->note[g_lang][0]) { drawFit(x + 32, cy, pw - 64, ce->note[g_lang], C_DIM); cy += 30; }
+        if (ce && ce->source && ce->source[0]) {
+            drawFit(x + 32, cy, pw - 64, std::string(L(S_COMPAT_SRC)) + ": " + ce->source + "  (" + ce->checked + ")", C_DIM);
+            cy += 30;
+        }
+    }
 
     if (it.kind == KIND_SYS) {
         snprintf(b, sizeof(b), "%s   %s %s", L(S_STATUS), it.enabled ? L(S_ON) : L(S_OFF),
@@ -1895,11 +2869,14 @@ static void drawItemDetail()
 static void drawRecDetail()
 {
     if (g_detailIdx < 0 || g_detailIdx >= (int)g_rec.size()) { g_detailKind = 0; return; }
-    const DbEntry& e = kDb[g_rec[g_detailIdx]];
-    bool inst = installedByDb(g_rec[g_detailIdx]) != nullptr;
+    int di = g_rec[g_detailIdx];
+    const DbEntry& e = kDb[di];
+    bool inst = installedByDb(di) != nullptr;
 
-    int pw = 1040, ph = 540;
-    int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2;
+    CacheInfo ci;
+    bool cached = readCache(di, &ci);
+    int pw = 1040, ph = cached ? 640 : 600;
+    int x = (SCR_W - pw) / 2, y = (SCR_H - FOOT_H - ph) / 2;
     drawPanelBg(x, y, pw, ph, C_ACCENT);
 
     drawBadge(x + 32, y + 28, 64, e.icon, e.color);
@@ -1913,13 +2890,45 @@ static void drawRecDetail()
     snprintf(b, sizeof(b), "%s   %s   ·   %s", L(S_LATEST), e.latest, e.date);
     drawFit(x + 32, cy, pw - 64, b, C_ACCENT); cy += 42;
 
+    // 固件适配：声明范围 | 当前固件 | 状态；再给注意事项与依据
+    const CompatEntry* ce = nullptr;
+    CompatStatus cst = compatStatusForKey(e.key, &ce);
+    std::string rng = compatRangeText(ce);
+    if (rng.empty()) rng = L(S_COMPAT_D_MISSING);
+    std::string cl = std::string(L(S_COMPAT_LINE)) + ": " + rng + "   ·   " + L(S_COMPAT_CURRENT) + " " + g_fw;
+    drawFit(x + 32, cy, pw - 64, cl, compatColor(cst), true); cy += 36;
+    if (ce && ce->note[g_lang] && ce->note[g_lang][0]) {
+        drawFit(x + 32, cy, pw - 64, std::string(compatText(cst)) + ": " + ce->note[g_lang], C_TEXT);
+        cy += 32;
+    }
+    if (ce && ce->source && ce->source[0]) {
+        drawFit(x + 32, cy, pw - 64, std::string(L(S_COMPAT_SRC)) + ": " + ce->source + "  (" + ce->checked + ")", C_DIM);
+    } else {
+        drawFit(x + 32, cy, pw - 64, std::string(L(S_COMPAT_SRC)) + ": " + L(S_COMPAT_D_MISSING), C_DIM);
+    }
+    cy += 38;
+
     const char* pst = inst ? L(S_INSTALLED) : L(S_NOTINST);
     uint32_t pc = inst ? C_ACCENT : C_DIM;
     drawPill(x + 32, cy, pst, pc);
+    int px = x + 32 + pillWidth(pst) + 10;
+    drawPill(px, cy, compatText(cst), compatColor(cst));
+    px += pillWidth(compatText(cst)) + 10;
     if (!e.repo || !e.repo[0]) {
-        drawT(x + 32 + pillWidth(pst) + 16, cy + 6, L(S_NOENTRY), C_DIM);
+        drawT(px + 6, cy + 6, L(S_NOENTRY), C_DIM);
+    }
+    if (cached) {
+        const char* cstl = L(S_DL_CACHED);
+        drawPill(px, cy, cstl, C_WARN);
     }
     cy += 54;
+
+    if (cached) {
+        std::string cline = std::string(L(S_DL_CACHED)) + "  v" + (ci.ver.empty() ? std::string("-") : ci.ver) +
+                            "  ·  " + fmtKB(ci.size) + "  ·  " + L(S_BG_SOURCE) + ": " + sourceLabel(ci.source);
+        drawFit(x + 32, cy, pw - 64, cline, C_TEXT);
+        cy += 38;
+    }
 
     cy = drawWrapped(x + 32, cy, pw - 64, e.desc[g_lang], C_TEXT) + 12;
     fillRect(x + 32, cy, pw - 64, 1, C_LINE);
@@ -2008,6 +3017,17 @@ static void drawCrashDetail()
     drawWrapped(x + 32, cy, pw - 64, raws.empty() ? "-" : raws, C_DIM);
 }
 
+static const char* fixHintText(int act)
+{
+    if (act == FIX_HBL) return L(S_FIX_HBL);
+    if (act == FIX_FUSEE) return L(S_FIX_FUSEE);
+    if (act == FIX_PATCH) return L(S_FIX_PATCH);
+    if (act == FIX_CLEAN) return L(S_FIX_CLEAN);
+    if (act == FIX_BOOT) return L(S_FIX_BOOT);
+    if (act == FIX_CRASH) return L(S_FIX_CRASH);
+    return "";
+}
+
 static void drawDiagDetail()
 {
     if (g_detailIdx < 0 || g_detailIdx >= (int)g_diag.size()) { g_detailKind = 0; return; }
@@ -2015,10 +3035,11 @@ static void drawDiagDetail()
     uint32_t col = (d.level == 0) ? C_OK : (d.level == 1) ? C_WARN : (d.level == 2) ? C_DANGER : C_DIM;
     uint32_t panelCol = d.isErrtable ? C_ACCENT : col;
 
+    bool hasBox = (!d.isErrtable && (d.fix != FIX_NONE || !d.extra.empty()));
     int pw = 1040;
-    int ph = d.isErrtable ? 630 : 460;
+    int ph = d.isErrtable ? 630 : (hasBox ? 620 : 480);
     int x = (SCR_W - pw) / 2;
-    int y = d.isErrtable ? 16 : (SCR_H - ph) / 2;
+    int y = d.isErrtable ? 16 : (SCR_H - FOOT_H - ph) / 2;
     drawPanelBg(x, y, pw, ph, panelCol);
 
     drawFit(x + 32, y + 24, pw - 220, L(d.title), C_HEAD, true);
@@ -2034,16 +3055,34 @@ static void drawDiagDetail()
 
     if (!d.detail.empty()) {
         drawFit(x + 32, cy, pw - 64, d.detail, C_TEXT, true);
-        cy += 44;
+        cy += 42;
     }
     if (d.title == S_D_CRASH && !g_crash.empty()) {
         drawT(x + 32, cy, std::string(L(S_CRASH_VIEW)) + "   A", C_ACCENT);
-        cy += 44;
+        cy += 40;
+    }
+    if (!d.extra.empty()) {
+        cy = drawWrappedLH(x + 32, cy, pw - 64, d.extra, C_TEXT, 28) + 6;
     }
     if (d.advice >= 0) {
         drawT(x + 32, cy, L(S_ADVICE), C_ACCENT, true);
-        cy += 40;
-        drawWrapped(x + 32, cy, pw - 64, L(d.advice), C_TEXT);
+        cy += 38;
+        if (cy < y + ph - (d.fix != FIX_NONE ? 160 : 24)) {
+            cy = drawWrapped(x + 32, cy, pw - 64, L(d.advice), C_TEXT) + 8;
+        }
+    }
+
+    if (d.fix != FIX_NONE) {
+        // 明确动作键：X 一键修复（仅程序能自动修的项才绘制，不画假按钮）
+        int bh = 130, bx = x + 32, by = y + ph - bh - 14, bw = pw - 64;
+        roundRect(bx, by, bw, bh, 16, C_PANEL2);
+        roundRectOutline(bx, by, bw, bh, 16, C_ACCENT, 1);
+        int kw = textW("X") + 18;
+        roundRect(bx + 16, by + 12, kw, 36, 10, C_ACCENT);
+        drawT(bx + 16 + 9, by + 16, "X", C_HEAD, true);
+        drawT(bx + 16 + kw + 14, by + 16, L(S_FIX_HINT), C_HEAD, true);
+        drawWrapped(bx + 16, by + 58, bw - 32, fixHintText(d.fix), C_TEXT);
+        addHot(bx, by, bw, bh, HOT_DIAG_FIX, 0);
     }
 }
 
@@ -2085,9 +3124,237 @@ static void drawConfirm()
     addHot(bx2, by, bw, bh, HOT_CONFIRM_YES, 0);
 }
 
+// ------------------------------------------------------------------ 后台任务条 / 完成弹框（3.2）
+static std::string jobRouteNow()
+{
+    int idx = g_job.routeIdx.load(std::memory_order_acquire);
+    if (idx >= 0 && idx < 2) {
+        char tmp[96];
+        memcpy(tmp, g_job.routeBuf[idx], sizeof(tmp));
+        tmp[sizeof(tmp) - 1] = 0;
+        if (tmp[0]) return sourceLabel(std::string(tmp));
+    }
+    return std::string();
+}
+
+static void drawJobBar()
+{
+    int mode = jobBarState();
+    if (!mode) return;
+    int ph = g_job.phase.load(std::memory_order_acquire);
+    bool errMode = (mode == 2);
+
+    int x = 20, w = SCR_W - 40, h = 62;
+    int y = SCR_H - FOOT_H - 70;
+    uint32_t accent = errMode ? C_DANGER : (ph == BG_INSTALL ? C_WARN : C_ACCENT);
+
+    roundRectBlend(x, y + 5, w, h, 18, C_BLACK, 100);
+    roundRect(x, y, w, h, 18, C_PANEL);
+    roundRectOutline(x, y, w, h, 18, accent, 1);
+    vGrad(x + 20, y + 1, w - 40, 3, accent, C_ACCENT_D);
+
+    const char* icon = errMode ? "!" : (ph == BG_INSTALL ? "↑" : "↓");
+    roundRect(x + 14, y + 13, 36, 36, 10, C_PANEL2);
+    roundRectOutline(x + 14, y + 13, 36, 36, 10, accent, 1);
+    drawT(x + 14 + (36 - textW(icon)) / 2, y + 19, icon, accent, true);
+
+    std::string name = errMode ? g_jobErrName : g_job.name;
+    drawFit(x + 62, y + 5, w - 62 - 250, name, C_HEAD, true);
+
+    if (errMode) {
+        drawFit(x + 62, y + 33, w - 62 - 28, g_jobErrText, C_WARN);
+        return;
+    }
+
+    size_t now = g_job.now.load(std::memory_order_relaxed);
+    size_t total = g_job.total.load(std::memory_order_relaxed);
+    if (total > 0 && now > total) now = total;
+
+    std::string phaseText;
+    std::string sizeText;
+    if (ph == BG_FETCH) {
+        phaseText = L(S_BG_FETCH);
+    } else if (ph == BG_DOWNLOAD) {
+        phaseText = L(S_BG_DOWNLOAD);
+        sizeText = fmtKB((unsigned long long)now) + " / " + (total > 0 ? fmtKB((unsigned long long)total) : std::string("?"));
+    } else if (ph == BG_FIX) {
+        phaseText = L(S_FIX_RUN);
+    } else {
+        phaseText = L(S_BG_INSTALL);
+    }
+    std::string subLine = phaseText + (sizeText.empty() ? std::string() : "   " + sizeText);
+    drawFit(x + 62, y + 33, 350, subLine, C_TEXT);
+
+    // 右侧：线路 + 百分比 + 进度条
+    int barX = x + 440, barW = w - 440 - 96;
+    int barY = y + 38;
+    std::string route = jobRouteNow();
+    if (route.empty() && (ph == BG_INSTALL || ph == BG_WAIT)) {
+        // 安装阶段线路已稳定（worker 在 phase 切换前写好 source）
+        if (!g_job.source.empty()) route = sourceLabel(g_job.source);
+    }
+    if (!route.empty()) {
+        std::string rt = std::string(L(S_BG_SOURCE)) + ": " + route;
+        drawT(x + w - 24 - textW(rt), y + 8, rt, C_DIM);
+    }
+
+    roundRect(barX, barY, barW, 10, 5, C_PANEL2);
+    roundRectOutline(barX, barY, barW, 10, 5, C_LINE, 1);
+
+    char pctBuf[16] = "";
+    if (ph == BG_DOWNLOAD && total > 0) {
+        int pct = (int)((unsigned long long)now * 100ULL / (unsigned long long)total);
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        int fillW = barW > 10 ? (barW - 4) * pct / 100 : 0;
+        if (fillW > 0) roundRect(barX + 2, barY + 2, fillW < 6 ? 6 : fillW, 6, 3, C_ACCENT);
+        snprintf(pctBuf, sizeof(pctBuf), "%d%%", pct);
+        drawT(x + w - 24 - textW(pctBuf), y + 30, pctBuf, C_ACCENT, true);
+    } else {
+        // 不确定进度：滑块来回移动（NEXUS 蓝，不使用第二强调色）
+        int segW = 150;
+        int span = barW - 4 - segW;
+        if (span < 1) span = 1;
+        int t = g_frameTick % 120;
+        int off = (t < 60) ? (t * span / 60) : ((120 - t) * span / 60);
+        roundRect(barX + 2 + off, barY + 2, segW, 6, 3, C_ACCENT);
+    }
+}
+
+static void drawJobDialog()
+{
+    if (!g_jobDialog) return;
+    blendRect(0, 0, SCR_W, SCR_H, C_BLACK, 200);
+
+    int pw = 820, ph = 356;
+    int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2;
+    drawPanelBg(x, y, pw, ph, C_ACCENT);
+
+    drawT(x + 36, y + 26, L(S_DL_DONE_TITLE), C_HEAD, true);
+
+    // 徽章 + 插件名
+    const DbEntry& e = kDb[g_job.dbIndex >= 0 && g_job.dbIndex < kDbCount ? g_job.dbIndex : 0];
+    drawBadge(x + 36, y + 82, 56, e.icon, e.color);
+    drawFit(x + 108, y + 78, pw - 144, g_job.name, C_HEAD, true);
+
+    std::string ver = g_job.ver.empty() ? std::string("-") : g_job.ver;
+    if (!ver.empty() && ver[0] != 'v' && ver[0] != 'V') ver = "v" + ver;
+    std::string info = ver + "   ·   " + fmtKB(g_job.dlSize);
+    drawT(x + 108, y + 118, info, C_TEXT);
+
+    std::string route = std::string(L(S_BG_SOURCE)) + ": " + sourceLabel(g_job.source);
+    drawT(x + 36, y + 158, route, C_ACCENT);
+
+    drawWrapped(x + 36, y + 198, pw - 72, L(S_DL_LATER_HINT), C_DIM);
+
+    int bw = 292, bh = 60, gap = 28;
+    int bx1 = x + pw / 2 - gap / 2 - bw;
+    int bx2 = x + pw / 2 + gap / 2;
+    int by = y + ph - 88;
+
+    // A = 立即安装（主按钮）
+    roundRect(bx1, by, bw, bh, 16, C_ACCENT);
+    int kAw = textW("A") + 18;
+    roundRect(bx1 + 14, by + 12, kAw, 36, 10, C_ACCENT_D);
+    drawT(bx1 + 14 + 9, by + 16, "A", C_HEAD, true);
+    drawT(bx1 + 14 + kAw + 14, by + 17, L(S_DL_INSTALL_NOW), C_HEAD, true);
+    addHot(bx1, by, bw, bh, HOT_JOB_YES, 0);
+
+    // B = 稍后
+    roundRect(bx2, by, bw, bh, 16, C_PANEL2);
+    roundRectOutline(bx2, by, bw, bh, 16, C_LINE, 1);
+    int kBw = textW("B") + 18;
+    roundRect(bx2 + 14, by + 12, kBw, 36, 10, C_PANEL3);
+    drawT(bx2 + 14 + 9, by + 16, "B", C_ACCENT, true);
+    drawT(bx2 + 14 + kBw + 14, by + 17, L(S_DL_LATER), C_TEXT, true);
+    addHot(bx2, by, bw, bh, HOT_JOB_NO, 0);
+}
+
+// ------------------------------------------------------------------ fix.txt 导出后的 U 盘引导弹框（3.2）
+static void drawUmsDialog()
+{
+    if (!g_umsDialog) return;
+    blendRect(0, 0, SCR_W, SCR_H, C_BLACK, 205);
+    int pw = 920, ph = 440;
+    int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2;
+    drawPanelBg(x, y, pw, ph, C_ACCENT);
+
+    drawT(x + 36, y + 28, L(S_FIXTXT_DONE_TITLE), C_HEAD, true);
+    drawT(x + 36, y + 76, "sdmc:/fix.txt", C_ACCENT);
+    drawWrapped(x + 36, y + 126, pw - 72, L(S_FIXTXT_BODY), C_TEXT);
+
+    int by = y + ph - 92, bh = 60;
+    int bwA = 510, bwB = 250, gap = 24;
+    int bxA = x + 36;
+    int bxB = bxA + bwA + gap;
+
+    roundRect(bxA, by, bwA, bh, 16, C_ACCENT);
+    int kAw = textW("A") + 18;
+    roundRect(bxA + 14, by + 12, kAw, 36, 10, C_ACCENT_D);
+    drawT(bxA + 14 + 9, by + 16, "A", C_HEAD, true);
+    drawFit(bxA + 14 + kAw + 14, by + 17, bwA - kAw - 42, L(S_FIXTXT_UMS), C_HEAD, true);
+    addHot(bxA, by, bwA, bh, HOT_UMS_YES, 0);
+
+    roundRect(bxB, by, bwB, bh, 16, C_PANEL2);
+    roundRectOutline(bxB, by, bwB, bh, 16, C_LINE, 1);
+    int kBw = textW("B") + 18;
+    roundRect(bxB + 14, by + 12, kBw, 36, 10, C_PANEL3);
+    drawT(bxB + 14 + 9, by + 16, "B", C_ACCENT, true);
+    drawT(bxB + 14 + kBw + 14, by + 17, L(S_FIXTXT_CLOSE), C_TEXT, true);
+    addHot(bxB, by, bwB, bh, HOT_UMS_NO, 0);
+}
+
+// ------------------------------------------------------------------ 固件不适配安装前确认框（默认取消）
+static void drawCompatConfirm()
+{
+    if (!g_compatConfirm || g_compatDi < 0 || g_compatDi >= kDbCount) return;
+    blendRect(0, 0, SCR_W, SCR_H, C_BLACK, 205);
+    const DbEntry& e = kDb[g_compatDi];
+    const CompatEntry* ce = nullptr;
+    CompatStatus cst = compatStatusForKey(e.key, &ce);
+    uint32_t col = (cst == COMPAT_BAD) ? C_DANGER : C_WARN;
+
+    int pw = 880, ph = 420;
+    int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2;
+    drawPanelBg(x, y, pw, ph, col);
+
+    drawBadge(x + 36, y + 26, 56, e.icon, e.color);
+    drawFit(x + 104, y + 24, pw - 140, e.name, C_HEAD, true);
+    drawFit(x + 104, y + 64, pw - 140, std::string(L(S_COMPAT_CONFIRM_TITLE)) + "  [" + compatText(cst) + "]", col, true);
+
+    std::string rng = compatRangeText(ce);
+    if (rng.empty()) rng = L(S_COMPAT_D_MISSING);
+    std::string rl = std::string(L(S_COMPAT_RANGE)) + ": " + rng + "      " + L(S_COMPAT_CURRENT) + ": " + g_fw;
+    drawT(x + 36, y + 118, rl, C_HEAD, true);
+    int cy = y + 160;
+    if (ce && ce->note[g_lang] && ce->note[g_lang][0]) {
+        cy = drawWrapped(x + 36, cy, pw - 72, ce->note[g_lang], C_TEXT) + 8;
+    }
+    drawWrapped(x + 36, cy, pw - 72, L(S_COMPAT_STILL_DL), C_DIM);
+
+    int bw = 260, bh = 58, gap = 28;
+    int bx1 = x + pw - 36 - bw - gap - bw;   // 取消（默认选中）
+    int bx2 = x + pw - 36 - bw;              // 仍要下载
+    int by = y + ph - 90;
+    bool selNo = (g_compatSel == 0);
+
+    roundRect(bx1, by, bw, bh, 16, selNo ? C_PANEL2 : C_PANEL);
+    roundRectOutline(bx1, by, bw, bh, 16, selNo ? C_ACCENT : C_LINE, selNo ? 2 : 1);
+    const char* noT = L(S_COMPAT_NO);
+    drawT(bx1 + (bw - textW(noT)) / 2, by + 14, noT, selNo ? C_HEAD : C_TEXT, selNo);
+    addHot(bx1, by, bw, bh, HOT_COMPAT_NO, 0);
+
+    roundRect(bx2, by, bw, bh, 16, !selNo ? col : C_PANEL);
+    roundRectOutline(bx2, by, bw, bh, 16, !selNo ? col : C_LINE, !selNo ? 2 : 1);
+    const char* yesT = L(S_COMPAT_YES);
+    drawT(bx2 + (bw - textW(yesT)) / 2, by + 14, yesT, C_HEAD, !selNo);
+    addHot(bx2, by, bw, bh, HOT_COMPAT_YES, 0);
+}
+
 // ------------------------------------------------------------------ 总绘
 static void renderFrame()
 {
+    g_frameTick++;
     fillRect(0, 0, SCR_W, SCR_H, C_BG);
     g_hots.clear();
     g_panelW = 0; g_panelH = 0;
@@ -2103,6 +3370,10 @@ static void renderFrame()
 
     if (g_detailKind) drawDetail();
     if (g_confirmReboot) drawConfirm();
+    drawJobBar();
+    if (g_compatConfirm) drawCompatConfirm();
+    drawJobDialog();
+    if (g_umsDialog) drawUmsDialog();
     drawFooter();
     drawToast();
 }
@@ -2176,6 +3447,194 @@ static void exportCrash()
     fprintf(f, "raw:\n%s\n", raws.c_str());
     bool ok = fflush(f) == 0 && fclose(f) == 0;
     toast(ok ? (std::string(L(S_EXPORTED)) + "  " + fname) : L(S_EXPORT_FAIL));
+}
+
+// ------------------------------------------------------------------ 导出 fix.txt（3.2）
+static std::string relFromRoot(const std::string& p)
+{
+    std::string R = ROOT;
+    if (p.compare(0, R.size(), R) == 0) {
+        std::string r = p.substr(R.size());
+        while (!r.empty() && r[0] == '/') r = r.substr(1);
+        return r;
+    }
+    return p;
+}
+
+static std::string fixTxtContent()
+{
+    std::string o;
+    char b[1024];
+    o += "# Switch CFW fix.txt - generated by PluginManager v" PM_VERSION "\n";
+    o += "# =====================================================================\n\n";
+    o += "## [EN] PROMPT FOR AI\n";
+    o += "You are an expert on Nintendo Switch CFW (Atmosphere, hekate, sys-patch, homebrew).\n";
+    o += "This file is a diagnostic snapshot of a Switch SD card in a broken/partially working state.\n";
+    o += "Task: read the diagnostics below, identify failing items, and repair the SD card contents.\n";
+    o += "The SD card will be mounted as a USB drive: either plugged into a PC, or via\n";
+    o += "hekate -> Tools -> USB Mass Storage. Use the paths relative to the SD root.\n";
+    o += "Rules: (1) back up every file before modifying or deleting it; (2) never format the card;\n";
+    o += "(3) do not touch Nintendo/ save data unless explicitly asked; (4) explain each change;\n";
+    o += "(5) when downloading Atmosphere files, use official GitHub releases (Atmosphere-NX/Atmosphere).\n\n";
+    o += "## [中文] 给 AI 的提示\n";
+    o += "你是 Nintendo Switch CFW（Atmosphere / hekate / sys-patch / 自制软件）专家。\n";
+    o += "本文件是 Switch SD 卡的诊断快照（含故障项）。请根据下面的「诊断结果」和「受影响文件」，\n";
+    o += "在挂载为 U 盘的 SD 卡上直接修复（用户会把卡插到电脑，或在 hekate → Tools → USB Mass Storage 中开启 U 盘模式）。\n";
+    o += "规则：(1) 修改或删除任何文件前先备份；(2) 不要格式化卡；(3) 不要动 Nintendo/ 下的存档；(4) 说明每步原因；\n";
+    o += "(5) 需要下载 Atmosphere 文件时只用官方 GitHub release（Atmosphere-NX/Atmosphere）。\n\n";
+
+    time_t nowt = time(nullptr);
+    o += "# ==================== Context / 上下文 ====================\n";
+    o += "model: Nintendo Switch (generic)\n";
+    o += "serial: <redacted - not collected by PluginManager / 已隐去，未采集>\n";
+    snprintf(b, sizeof(b), "firmware: %s\n", g_fw.c_str()); o += b;
+    o += "plugin_manager_version: " PM_VERSION "\n";
+    snprintf(b, sizeof(b), "generated: %s\n\n", fmtDate((long)nowt).c_str()); o += b;
+
+    o += "# ==================== Atmosphere / boot files ====================\n";
+    const char* files[] = {
+        "/atmosphere/package3", "/bootloader/payloads/fusee.bin",
+        "/atmosphere/hbl.nsp", "/hbmenu.nro", "/atmosphere/reboot_payload.bin",
+        "/bootloader/hekate_ipl.ini"
+    };
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        std::string p = std::string(ROOT) + files[i];
+        long long sz = fileSize(p);
+        if (sz >= 0) snprintf(b, sizeof(b), "%-38s exists  date=%s  size=%lld\n", files[i], fmtDate(fileMTime(p)).c_str(), sz);
+        else snprintf(b, sizeof(b), "%-38s MISSING\n", files[i]);
+        o += b;
+    }
+    {
+        std::string pd = std::string(ROOT) + "/atmosphere/exefs_patches";
+        long npt = newestMTimeIn(pd);
+        std::vector<std::string> fl = listDir(pd);
+        snprintf(b, sizeof(b), "%-38s %s  date=%s  entries=%d\n", "/atmosphere/exefs_patches/",
+                 npt > 0 ? "exists" : "MISSING", fmtDate(npt).c_str(), (int)fl.size());
+        o += b;
+    }
+    {
+        std::string ini = readFileSmall(std::string(ROOT) + "/bootloader/hekate_ipl.ini", 16384);
+        std::string bw = iniValue(ini, "bootwait");
+        int sec = 0;
+        for (size_t i = 0; i < ini.size(); i++) if (ini[i] == '[') sec++;
+        snprintf(b, sizeof(b), "hekate_ipl.ini summary: bytes=%d  bootwait=%s  sections=%d\n\n",
+                 (int)ini.size(), bw.empty() ? "(not set)" : bw.c_str(), sec);
+        o += b;
+    }
+
+    o += "# ==================== System modules ====================\n";
+    for (size_t i = 0; i < g_inst.size(); i++) {
+        const Item& it = g_inst[i];
+        if (it.kind != KIND_SYS) continue;
+        std::string cst = "-";
+        if (it.db >= 0) cst = compatText(compatStatusForKey(kDb[it.db].key));
+        snprintf(b, sizeof(b), "- %s | %s | ver=%s | %s | compat=%s\n", it.key.c_str(), it.name.c_str(),
+                 it.verLocal.empty() ? "?" : it.verLocal.c_str(), it.enabled ? "enabled" : "disabled", cst.c_str());
+        o += b;
+    }
+
+    o += "\n# ==================== Overlays & NRO tools ====================\n";
+    for (size_t i = 0; i < g_inst.size(); i++) {
+        const Item& it = g_inst[i];
+        if (it.kind == KIND_SYS) continue;
+        std::string cst = "-";
+        if (it.db >= 0) cst = compatText(compatStatusForKey(kDb[it.db].key));
+        snprintf(b, sizeof(b), "- [%s] %s | %s | ver=%s | compat=%s\n", kindText(it.kind), it.name.c_str(),
+                 relFromRoot(it.path).c_str(), it.verLocal.empty() ? "?" : it.verLocal.c_str(), cst.c_str());
+        o += b;
+    }
+
+    snprintf(b, sizeof(b), "\n# ==================== Diagnostics (%d items) ====================\n", (int)g_diag.size());
+    o += b;
+    for (size_t i = 0; i < g_diag.size(); i++) {
+        const Diag& d = g_diag[i];
+        const char* lv = (d.level == 0) ? "OK" : (d.level == 1) ? "WARN" : (d.level == 2) ? "ERROR" : "INFO";
+        o += "[" + std::string(lv) + "] ";
+        o += L(d.title);
+        if (!d.detail.empty()) o += ": " + d.detail;
+        o += "\n";
+        if (!d.extra.empty()) {
+            std::string ex = d.extra;
+            size_t pos = 0;
+            while (pos < ex.size()) {
+                size_t nl = ex.find('\n', pos);
+                std::string ln = (nl == std::string::npos) ? ex.substr(pos) : ex.substr(pos, nl - pos);
+                o += "    " + ln + "\n";
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+        }
+        if (d.advice >= 0) { o += std::string("    advice: ") + L(d.advice) + "\n"; }
+        if (d.fix != FIX_NONE) { o += std::string("    fixable: yes - ") + fixHintText(d.fix) + "\n"; }
+    }
+
+    o += "\n# ==================== Crash reports ====================\n";
+    if (g_crash.empty()) o += "(none)\n";
+    for (size_t i = 0; i < g_crash.size(); i++) {
+        std::string tid, advice, raws;
+        crashParse(g_crash[i], tid, advice, raws);
+        if (raws.size() > 160) raws = raws.substr(0, 160) + "...";
+        snprintf(b, sizeof(b), "- %s | size=%lld | title_id=%s\n    advice: %s\n    raw: %s\n",
+                 relFromRoot(g_crash[i]).c_str(), fileSize(g_crash[i]), tid.empty() ? "-" : tid.c_str(),
+                 advice.c_str(), raws.empty() ? "-" : raws.c_str());
+        o += b;
+    }
+
+    o += "\n# ==================== SD space, NCA, cleanables ====================\n";
+    {
+        struct statvfs sv;
+        if (statvfs((std::string(ROOT) + "/").c_str(), &sv) == 0 && sv.f_blocks > 0) {
+            double totalGb = (double)sv.f_blocks * (double)sv.f_frsize / 1073741824.0;
+            double freeGb  = (double)sv.f_bavail * (double)sv.f_frsize / 1073741824.0;
+            snprintf(b, sizeof(b), "sd_free_gb: %.2f\nsd_total_gb: %.2f\n", freeGb, totalGb);
+            o += b;
+        }
+    }
+    for (size_t i = 0; i < g_diag.size(); i++) {
+        if (g_diag[i].title == S_D_NCA || g_diag[i].title == S_D_FREE) {
+            o += std::string("nca/storage: ") + g_diag[i].detail + "\n";
+        }
+    }
+    snprintf(b, sizeof(b), "zero_byte_nca: %d\n", (int)g_zeroNcas.size()); o += b;
+    for (size_t i = 0; i < g_zeroNcas.size(); i++) o += "  - " + g_zeroNcas[i] + "\n";
+    {
+        std::vector<std::string> fl;
+        std::string pbase = std::string(ROOT) + "/switch/PluginManager";
+        unsigned long long bytes = 0;
+        collectCleanables(pbase + "/dl", true, &fl, &bytes);
+        collectCleanables(pbase + "/cache", false, &fl, &bytes);
+        snprintf(b, sizeof(b), "cleanable_leftovers: %d files, %s\n", (int)fl.size(), fmtKB(bytes).c_str()); o += b;
+        for (size_t i = 0; i < fl.size() && i < 30; i++) o += "  - " + relFromRoot(fl[i]) + "\n";
+    }
+
+    o += "\n# ==================== Plugin x firmware compatibility ====================\n";
+    o += "# checked: " + std::string(COMPAT_CHECKED) + " (current firmware " + g_fw + ")\n";
+    for (int i = 0; i < kDbCount; i++) {
+        const CompatEntry* ce = nullptr;
+        CompatStatus st = compatStatusForKey(kDb[i].key, &ce);
+        std::string rng = compatRangeText(ce);
+        if (rng.empty()) rng = "undeclared";
+        snprintf(b, sizeof(b), "- %s | %s | declared=%s | range=%s | source=%s\n", kDb[i].name, compatText(st),
+                 (ce && ce->declared) ? "yes" : "no", rng.c_str(),
+                 (ce && ce->source) ? ce->source : "(none)");
+        o += b;
+        if (ce && ce->note[g_lang] && ce->note[g_lang][0]) o += std::string("    note: ") + ce->note[g_lang] + "\n";
+    }
+    o += "\n# End of fix.txt\n";
+    return o;
+}
+
+static void exportFixTxt()
+{
+    if (jobIsActive()) {
+        toast(std::string(L(S_BG_BUSY)) + (g_job.name.empty() ? std::string("-") : g_job.name));
+        return;
+    }
+    if (!g_diagDone) runDiag();
+    std::string content = fixTxtContent();
+    std::string path = std::string(ROOT) + "/fix.txt";
+    if (!writeFileAtomic(path, content)) { toast(L(S_FIXTXT_FAIL)); return; }
+    g_umsDialog = true;
 }
 
 static void openRecDetail(int idx)
@@ -2267,8 +3726,34 @@ static void handleHot(const Hot& h)
         else g_detailKind = 0;
         break;
     case HOT_INSTALL:
-        if (g_detailKind == 2 && g_detailIdx >= 0 && g_detailIdx < (int)g_rec.size())
-            installEntry(g_rec[g_detailIdx]);
+        if (g_detailKind == 2 && g_detailIdx >= 0 && g_detailIdx < (int)g_rec.size()) {
+            int di = g_rec[g_detailIdx];
+            CacheInfo ci;
+            startInstall(di, readCache(di, &ci));
+        }
+        break;
+    case HOT_CLEAN_CACHE:
+        if (g_detailKind == 2 && g_detailIdx >= 0 && g_detailIdx < (int)g_rec.size()) {
+            if (jobIsActive()) {
+                toast(std::string(L(S_BG_BUSY)) + (g_job.name.empty() ? std::string("-") : g_job.name));
+            } else {
+                cleanCache(g_rec[g_detailIdx]);
+                toast(L(S_DL_CACHE_CLEANED));
+            }
+        }
+        break;
+    case HOT_JOB_YES:
+        if (g_jobDialog) {
+            g_job.decide.store(1, std::memory_order_release);
+            g_jobDialog = false;
+        }
+        break;
+    case HOT_JOB_NO:
+        if (g_jobDialog) {
+            g_job.decide.store(2, std::memory_order_release);
+            g_jobDialog = false;
+            toast(L(S_DL_CACHE_SAVED));
+        }
         break;
     case HOT_TOGGLE:
         if (g_detailKind == 1 && g_detailIdx >= 0 && g_detailIdx < (int)g_inst.size())
@@ -2279,6 +3764,31 @@ static void handleHot(const Hot& h)
         break;
     case HOT_CRASH_VIEW:
         openDiagFromDetail();
+        break;
+    case HOT_DIAG_FIX:
+        if (g_detailKind == 4 && g_detailIdx >= 0 && g_detailIdx < (int)g_diag.size() &&
+            g_diag[g_detailIdx].fix != FIX_NONE)
+            startFix(g_diag[g_detailIdx].fix);
+        break;
+    case HOT_EXPORT_FIX:
+        exportFixTxt();
+        break;
+    case HOT_UMS_NO:
+        g_umsDialog = false;
+        break;
+    case HOT_UMS_YES:
+        if (g_umsDialog) { g_umsDialog = false; doRebootConfirmed(); }
+        break;
+    case HOT_COMPAT_NO:
+        g_compatConfirm = false;
+        break;
+    case HOT_COMPAT_YES:
+        if (g_compatConfirm) {
+            g_compatConfirm = false;
+            int di = g_compatDi;
+            bool fc = g_compatFromCache;
+            startInstallNow(di, fc);
+        }
         break;
     case HOT_CONFIRM_NO:
         g_confirmReboot = false;
@@ -2292,7 +3802,8 @@ static void handleHot(const Hot& h)
 
 static bool isDetailHot(int act)
 {
-    return act == HOT_BACK || act == HOT_INSTALL || act == HOT_TOGGLE || act == HOT_EXPORT || act == HOT_CRASH_VIEW;
+    return act == HOT_BACK || act == HOT_INSTALL || act == HOT_TOGGLE || act == HOT_EXPORT ||
+           act == HOT_CRASH_VIEW || act == HOT_CLEAN_CACHE || act == HOT_DIAG_FIX;
 }
 
 static void handleTouch()
@@ -2309,7 +3820,13 @@ static void handleTouch()
         bool handled = false;
         for (int i = (int)g_hots.size() - 1; i >= 0; i--) {
             const Hot& h = g_hots[i];
-            if (g_confirmReboot) {
+            if (g_umsDialog) {
+                if (h.act != HOT_UMS_YES && h.act != HOT_UMS_NO) continue;
+            } else if (g_jobDialog) {
+                if (h.act != HOT_JOB_YES && h.act != HOT_JOB_NO) continue;
+            } else if (g_compatConfirm) {
+                if (h.act != HOT_COMPAT_NO && h.act != HOT_COMPAT_YES && h.act != HOT_BACK) continue;
+            } else if (g_confirmReboot) {
                 if (h.act != HOT_CONFIRM_NO && h.act != HOT_CONFIRM_YES && h.act != HOT_BACK) continue;
             } else if (g_detailKind) {
                 if (!isDetailHot(h.act)) continue;
@@ -2320,7 +3837,7 @@ static void handleTouch()
                 break;
             }
         }
-        if (!handled && !g_confirmReboot && g_detailKind && g_panelH > 0) {
+        if (!handled && !g_umsDialog && !g_jobDialog && !g_compatConfirm && !g_confirmReboot && g_detailKind && g_panelH > 0) {
             // 点详情面板内部不关闭；点面板外关闭
             bool inside = tx >= g_panelX && tx <= g_panelX + g_panelW &&
                           ty >= g_panelY && ty <= g_panelY + g_panelH;
@@ -2355,6 +3872,9 @@ int main(int argc, char** argv)
     framebufferCreate(&g_fb, nwindowGetDefault(), SCR_W, SCR_H, PIXEL_FORMAT_RGBA_8888, 2);
     framebufferMakeLinear(&g_fb);
 
+    netSetRoot(ROOT);
+    netReloadConfig();
+
     scanCard();
 
     int holdDir = 0;
@@ -2365,10 +3885,44 @@ int main(int argc, char** argv)
         u64 dn = padGetButtonsDown(&pad);
         u64 held = padGetButtons(&pad);
 
+        pollJob();
+
         if (g_quit) break;
 
-        if (g_confirmReboot) {
-            if (dn & HidNpadButton_Plus) break;
+        if (g_jobDialog) {
+            if (dn & HidNpadButton_Plus) { g_quit = true; break; }
+            if (dn & HidNpadButton_A) {
+                g_job.decide.store(1, std::memory_order_release);
+                g_jobDialog = false;
+            } else if (dn & HidNpadButton_B) {
+                g_job.decide.store(2, std::memory_order_release);
+                g_jobDialog = false;
+                toast(L(S_DL_CACHE_SAVED));
+            }
+        } else if (g_umsDialog) {
+            if (dn & HidNpadButton_Plus) { g_quit = true; break; }
+            if (dn & HidNpadButton_B) g_umsDialog = false;
+            else if (dn & HidNpadButton_A) {
+                g_umsDialog = false;
+                doRebootConfirmed();
+            }
+        } else if (g_compatConfirm) {
+            if (dn & HidNpadButton_Plus) { g_quit = true; break; }
+            if (dn & HidNpadButton_B) g_compatConfirm = false;
+            if (dn & (HidNpadButton_Left | HidNpadButton_Right | HidNpadButton_L | HidNpadButton_R))
+                g_compatSel = 1 - g_compatSel;
+            if (dn & HidNpadButton_A) {
+                if (g_compatSel == 0) {
+                    g_compatConfirm = false;
+                } else {
+                    g_compatConfirm = false;
+                    int di = g_compatDi;
+                    bool fc = g_compatFromCache;
+                    startInstallNow(di, fc);
+                }
+            }
+        } else if (g_confirmReboot) {
+            if (dn & HidNpadButton_Plus) { g_quit = true; break; }
             if (dn & HidNpadButton_B) g_confirmReboot = false;
             if (dn & (HidNpadButton_Left | HidNpadButton_Right | HidNpadButton_L | HidNpadButton_R))
                 g_confirmSel = 1 - g_confirmSel;
@@ -2377,17 +3931,30 @@ int main(int argc, char** argv)
                 else doRebootConfirmed();
             }
         } else if (g_detailKind) {
-            if (dn & HidNpadButton_Plus) break;
+            if (dn & HidNpadButton_Plus) { g_quit = true; break; }
             if (dn & HidNpadButton_B) g_detailKind = 0;
             else if (dn & HidNpadButton_A) {
-                if (g_detailKind == 2 && g_detailIdx >= 0 && g_detailIdx < (int)g_rec.size())
-                    installEntry(g_rec[g_detailIdx]);
-                else if (g_detailKind == 4)
+                if (g_detailKind == 2 && g_detailIdx >= 0 && g_detailIdx < (int)g_rec.size()) {
+                    int di = g_rec[g_detailIdx];
+                    CacheInfo ci;
+                    startInstall(di, readCache(di, &ci));
+                } else if (g_detailKind == 4) {
                     openDiagFromDetail();
+                }
             } else if (dn & HidNpadButton_X) {
                 if (g_detailKind == 1 && g_detailIdx >= 0 && g_detailIdx < (int)g_inst.size())
                     toggleModule(g_detailIdx);
-                else if (g_detailKind == 3) exportCrash();
+                else if (g_detailKind == 2 && g_detailIdx >= 0 && g_detailIdx < (int)g_rec.size()) {
+                    if (jobIsActive()) {
+                        toast(std::string(L(S_BG_BUSY)) + (g_job.name.empty() ? std::string("-") : g_job.name));
+                    } else {
+                        cleanCache(g_rec[g_detailIdx]);
+                        toast(L(S_DL_CACHE_CLEANED));
+                    }
+                } else if (g_detailKind == 3) exportCrash();
+                else if (g_detailKind == 4 && g_detailIdx >= 0 && g_detailIdx < (int)g_diag.size() &&
+                         g_diag[g_detailIdx].fix != FIX_NONE)
+                    startFix(g_diag[g_detailIdx].fix);
             } else if (dn & HidNpadButton_Y) {
                 g_lang = (g_lang + 1) % LNG_COUNT;
             } else if (g_detailKind == 3 && !g_crash.empty()) {
@@ -2399,8 +3966,11 @@ int main(int argc, char** argv)
                 }
             }
         } else {
-            if (dn & HidNpadButton_Plus) break;
-            if (dn & HidNpadButton_Y) g_lang = (g_lang + 1) % LNG_COUNT;
+            if (dn & HidNpadButton_Plus) { g_quit = true; break; }
+            if (dn & HidNpadButton_Y) {
+                if (g_tab == 3) exportFixTxt();
+                else g_lang = (g_lang + 1) % LNG_COUNT;
+            }
 
             if (dn & (HidNpadButton_Right | HidNpadButton_R)) { g_tab = (g_tab + 1) % 5; holdDir = 0; }
             if (dn & (HidNpadButton_Left | HidNpadButton_L)) { g_tab = (g_tab + 4) % 5; holdDir = 0; }
@@ -2442,6 +4012,7 @@ int main(int argc, char** argv)
         svcSleepThread(16666666L);
     }
 
+    cancelJobAndJoin();   // 退出前安全取消后台下载并回收线程，避免退出卡死
     netExit();
     framebufferClose(&g_fb);
     return 0;

@@ -8,6 +8,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_FILES = [
     os.path.join(ROOT, "source", "strings.cpp"),
     os.path.join(ROOT, "source", "app.cpp"),
+    os.path.join(ROOT, "source", "compat.cpp"),
 ]
 FONT_CANDIDATES = [
     "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",

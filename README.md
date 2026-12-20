@@ -1,140 +1,179 @@
-# Plugin Manager 3.1.0（Switch 插件管理器）
+# Switch Plugin Manager（插件管家）
 
-纯 libnx 编写的 Switch 自制应用：把卡上的 sysmodule / overlay / 工具集中管理，按内置数据库比对版本、给出推荐，联网检查 GitHub Release 并一键下载安装；同时提供「重启到 hekate」与 Atmosphère 诊断 / 崩溃分析。
+[![Release](https://img.shields.io/github/v/release/niufox/SwitchPluginManager)](https://github.com/niufox/SwitchPluginManager/releases)
+[![Build](https://github.com/niufox/SwitchPluginManager/actions/workflows/build.yml/badge.svg)](https://github.com/niufox/SwitchPluginManager/actions/workflows/build.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-4176E9.svg)](LICENSE)
 
-- **界面规范**：03 NEXUS 蓝地球三色调（底色 `#0A0D1E`、面板蓝阶、唯一强调色 `#4176E9`，语义色 正常/提醒/危险），60/30/10 面积比
-- **语言**：中文 / English / Русский，运行中按 `Y` 实时切换
-- **网络**：libcurl + mbedTLS；`api.github.com` 直连，失败自动走 `gh-proxy.com` / `ghfast.top` 镜像；下载到 `.part` 后原子落盘
-- **依赖**：libnx、libcurl、mbedTLS、zlib；无 romfs、无外部字体文件（字库编译进 `font_data.cpp`）
+**简体中文** | [English](README.en.md) | [Русский](README.ru.md)
 
----
+一个纯 libnx C++ 编写的 Nintendo Switch 自制插件管家：管理已安装插件/覆盖菜单/工具与系统模块，在线检查与安装推荐插件，重启引导到 hekate，并提供 CFW 诊断、一键修复与 fix.txt 导出。
 
-## 五个页面
+- 更新地址 / Releases：<https://github.com/niufox/SwitchPluginManager/releases>
+- 当前版本：**v3.2.0**（MIT License）
 
-| 页面 | 内容 |
-|---|---|
-| **已装** | 扫描 `sdmc:/atmosphere/contents/*`，读 `toolbox.json` 拿名称与 Title ID，显示启用状态（`flags/boot2.flag`）；命中数据库时显示本地/最新版本与「已是最新 / 可能过期 / 版本未知」结论 |
-| **推荐** | 内置数据库清单，按必装优先排序，显示最新版本、发布日期、已装未装；`A` 查看详情并安装 / 更新 |
-| **重启引导** | 一键把 `sdmc:/atmosphere/reboot_payload.bin` 更新为 hekate payload 并设置 `bootwait=15`，随后重启进入 hekate 菜单（可直接进 Tools → USB Mass Storage）。`X` 仅准备文件不重启 |
-| **诊断** | 大气层主包 / fusee / hbl / exefs_patches / 系统模块 / emuMMC / 真实 NAND 空间 / 联网 / 崩溃报告等检查；按 `A` 查看详情、错误码对照表与崩溃报告 |
-| **关于** | 版本、用途、数据来源、备份与恢复说明、语言说明 |
+![已安装](docs/screenshots/zh/01-installed.png)
+![后台下载](docs/screenshots/zh/05-job-bar.png)
+![诊断一键修复](docs/screenshots/zh/10-diag-fix.png)
 
-### 按键
+## v3.2.0 新特性
 
-```
-← →      切换页面
-↑ ↓      移动选择
-A        打开详情 / 安装 / 确认
-B        返回 / 关闭弹窗
-X        检查更新（已装页）/ 启用停用模块（已装详情）/ 仅准备引导文件（重启引导）
-Y        切换语言（中文 → English → Русский）
-+        退出
-```
+### 1. 后台线程下载 + 完成提醒安装
+- 下载/安装在后台线程执行（libnx `threadCreate`，栈 0x40000），下载期间可继续浏览、切换标签页。
+- 只在**后台下载中**才会出现底部任务条：插件名、阶段（获取版本 → 下载中 → 等待确认 → 安装中）、进度/大小、当前线路（`线路: 直连` / `镜像域名`）、百分比与进度条；失败时变红色错误条。
+- 下载完成后弹出确认框：**A = 立即安装** / **B = 稍后**（保留缓存，可在推荐详情再次安装或清理缓存）。
+- 缓存位于 `switch/PluginManager/cache/<key>/`（`meta.ini` + 安装包），推荐详情会显示缓存版本/大小/线路，并支持 `X` 清理缓存。
+- 退出应用或 `+` 退出时会安全取消后台任务并回收线程（正在下载的 `.part` 保留，下次可续传）。
 
-触屏可用：点侧栏切页、点语言胶囊切换、点列表行选择/打开、点底部键位等同按键；重启确认框默认选中「取消」。
+### 2. 国内网络加速（直连 + 镜像实测 / 探测 / 回退 / 续传）
+- 先探测候选线路（HTTPS Range 0–1023，3.5 秒超时；API 4 秒），可用线路按延迟排序，直连优先可配置；坏镜像（下载/API 失败）自动降权，全部失败时给出汇总错误。
+- `.part` 跨镜像 **Range 续传**，服务器不支持 Range 时自动从头重试；成功后原子替换目标文件；600 秒总超时 / 25 秒低速超时 / 6 次重定向。
+- 配置文件 `sdmc:/switch/PluginManager/config.ini`（首次运行自动生成带注释的默认模板）：
+  ```ini
+  mirrors=1
+  direct_first=1
+  custom_mirrors=
+  ```
+  - `mirrors=0` 关闭镜像只用直连；`direct_first=1` 直连排最前，`0` 镜像优先。
+  - `custom_mirrors=` 填自定义前缀（逗号/分号分隔，如 `https://gh-proxy.com/`），自定义项始终优先。
+- 关于页显示网络配置、可用镜像列表与配置路径；三语文案同步。
 
----
+**2026-12-20 本机 curl 实测结果（测试资产 177,416 字节，sha256 前缀 `089ecb8c`）：**
 
-## 3.1.0 重点修复
+| 镜像前缀 | 资产下载 | API 代理 | 结果 |
+| --- | --- | --- | --- |
+| `https://gh-proxy.com/` | 约 0.9–1.5 s | 可用 | 默认启用（apiCap） |
+| `https://gh-proxy.org/` | 约 1.1–1.5 s（偶有超时） | 可用 | 默认启用（apiCap） |
+| `https://gh.ddlc.top/` | 约 1.3 s | 不可用（404） | 默认启用（仅资产） |
+| `https://ghproxy.net/` | 约 1.6–2.5 s | 不可用（403） | 默认启用（仅资产） |
+| 直连 `github.com` | 177 KB 约 18 s，30 s 超时失败一次 | 很快 | 兜底 / 可配置为优先 |
+| `ghfast.top`、`hub.gitmirror.com` | DNS 失败 | — | 不内置 |
+| `github.moeyy.xyz`、`gh.llkk.cc` | 超时 | — | 不内置 |
+| `ghproxy.cc` | 连接失败 | — | 不内置 |
+| `ghproxy.homeboyc.cn` | 403 | — | 不内置 |
+| `api.kkgithub.com` | 证书过期 / 403 限流 | 不可用 | 不内置 |
 
-1. **重启到 hekate 进入正版系统**：旧版未向 `bpc:ams` 发送 payload 就调用 `spsmShutdown`。现按 Atmosphère `reboot_to_payload` 顺序实现：校验机型（仅 Erista / Mariko）→ 读取 payload 到 0x24000 对齐缓冲（hekate 6.5.6 为 110268 字节）→ `bpc:ams` 65001 发送 → `spsmShutdown(true)`；失败时回退 `bpc` 关机并恢复 `sm` 服务，toast 显示错误码。每次覆盖前把旧 `reboot_payload.bin` / `hekate_ipl.ini` 备份为 `.bak`。
-2. **联网 / 下载不可用**：旧版 JSON 解析不能处理带空格 / 转义 / `\uXXXX` 的 GitHub 响应。现新增无依赖 `ghjson` 解析器（含代理对转 UTF-8、API 错误 `message` 透出），网络层重写为直连 + 双镜像回退、12s 超时、重定向与 HTTP 状态检查、可读错误（DNS / 超时 / 403 限流）；下载写 `.part`，校验 Content-Length 后原子替换。
-3. **安装 / 解压安全**：解压前检查每个路径（拒绝 `..`、绝对路径、盘符、`__MACOSX`、`._*`），限制单文件大小与条目数；覆盖前把旧文件备份到 `sdmc:/switch/PluginManager/backup/<插件key>/`；写入先 `.pmtmp` 再 rename；资产选择修正 DBI 等仓库误选 `latest.zip` 的问题。
+### 3. 诊断页：能直接解决的直接解决
+诊断现在共 12 项（含新增「引导准备」「插件固件适配」）。**只有程序能自动修复的项才会显示动作键**；修复前一律把旧文件备份到 `sdmc:/switch/PluginManager/backup/`，修复在后台线程执行，完成后自动重扫诊断并 toast 结果。
 
----
+| 诊断项 | 可修复条件 | 动作键 | 实现方式 |
+| --- | --- | --- | --- |
+| hbl.nsp / hbmenu.nro 缺失或比 package3 旧超过 60 天 | 总是可修 | `X 一键修复` | 查询 `Atmosphere-NX/Atmosphere` 最新 release，后台下载 `atmosphere-*.zip`（走镜像/续传逻辑），用 unzip 选择性解出 `atmosphere/hbl.nsp` 与 `hbmenu.nro` 到 SD 对应位置，旧文件备份到 `backup/atmo_fix/hbl/` |
+| fusee.bin 缺失或与 package3 相差 > 7 天 | 总是可修 | `X 一键修复` | 下载同一 Atmosphere release 的 `fusee.bin` 资产，备份旧文件到 `backup/atmo_fix/fusee/bootloader/payloads/fusee.bin`，原子替换 `bootloader/payloads/fusee.bin` |
+| exefs_patches 缺失 / 比 package3 旧超过 60 天 | 已安装 sys-patch 且目录存在 | `X 一键修复` | 把 `atmosphere/exefs_patches` 整体移到 `backup/atmo_fix/exefs_patches_<时间戳>`（交给 sys-patch 运行时打补丁）；未装 sys-patch 或目录不存在时只给 sigpatches 搜索提示，不画按钮 |
+| 0 字节 NCA | 存在可清理残留（dl 或 cache/.part/.pmtmp） | `X 一键修复` | 清理 `switch/PluginManager/dl` 与 `cache` 中的 `.part/.pmtmp` 并释放空间；详情列出受影响 NCA 文件清单，建议连电脑删除后重新拷贝或用 DBI 重装 |
+| SD 剩余空间不足（< 2 GB） | 存在可清理残留 | `X 一键修复` | 同上，详情列出可清理项与大小；无可清理项时只给建议 |
+| reboot_payload.bin 缺失/大小异常 或 bootwait≠15 | SD 上存在可用 hekate payload（`hekate*.bin` / `payload.bin` / `update.bin` 等） | `X 一键修复` | 复用 `preparePayloadFile()`：备份旧文件 → 写 `atmosphere/reboot_payload.bin` → `bootloader/hekate_ipl.ini` 写回 `bootwait=15`；找不到 payload 源时只给提示 |
+| 崩溃报告 | `g_crash` 非空 | `X 一键修复` | 先把报告备份到 `backup/crash/<原相对路径>` 再删除原文件；详情仍可按 `A` 查看 |
+| 大气层主包 package3 缺失 | 不可自动修 | 无按钮 | 说明原因并建议重新拷贝 Atmosphère 或进 hekate U 盘模式补齐 |
+| 系统模块 / DNS 拦截规则 / 错误码对照表 | 不可自动修 | 无按钮 | 信息项 + 下一步说明 |
+| 插件固件适配 | 不可自动修 | 无按钮 | 列出已安装但不适配/需注意的插件，给出停用/更换版本建议 |
+
+### 4. 导出 fix.txt + 引导用 AI 修复
+- 诊断页按 `Y` 导出 `sdmc:/fix.txt`（UTF-8 纯文本，Markdown 友好）；导出后弹出引导框：**A = 直接重启到 hekate（U 盘模式）** / **B = 关闭**，提示把 SD 卡插到电脑（或 hekate → Tools → USB Mass Storage），把 `fix.txt` 交给豆包 / WorkBuddy / Claude / Codex 等 AI 按文件内容在 U 盘上修复。
+- `fix.txt` 开头有中英双语「给 AI 的提示词」；正文包含：
+  - 机型（通用 Nintendo Switch）与序列号脱敏（**不采集序列号**）、固件版本、PluginManager 版本、生成日期；
+  - `package3` / `fusee.bin` / `hbl.nsp` / `hbmenu.nro` / `reboot_payload.bin` / `hekate_ipl.ini` / `exefs_patches` 的日期与大小、`hekate_ipl.ini` 摘要（bootwait、sections）；
+  - 已装系统模块与启停状态、overlays / NRO 工具列表；
+  - 12 项诊断逐条结果、建议与可修复动作、受影响文件清单；
+  - 崩溃报告摘要（Title ID / 建议 / raw 片段）；
+  - SD 剩余空间、0 字节 NCA 清单、可清理残留；
+  - 13 条插件×固件适配结论与来源链接。
+
+### 5. 底栏提示语与更新检查
+- 底栏主提示：`L/R 切换标签页   ↑/↓ 切换条目   A 进入   X 检查更新`，右侧保留 `+ 退出`（英/俄文同步）。
+- 关于页显示更新地址：`https://github.com/niufox/SwitchPluginManager/releases`。
+- `X 检查更新` 除了检查已安装插件，也会检查本应用自身在 GitHub Releases 上的最新版本；有新版本时在关于页与 toast 提示「插件管家有新版本 vX.Y.Z：<地址>」。
+
+### 6. 插件 × 固件适配表
+内置 13 条「插件 × 固件」适配数据（`source/compat.cpp`），运行时读取固件版本（如 `23.6.0`）判定：**适配 / 注意 / 不适配 / 未验证**。
+- 推荐页、已安装页每行显示适配徽章（适配=强调蓝、注意=`#F4B57E`、不适配=`#D31636`、未验证=灰）；推荐页把不适配项沉底置灰，已安装页把不兼容项标红。
+- 详情页显示「适配固件：声明范围 ｜ 当前固件」、注意事项与依据链接（含核对日期）。
+- 安装前拦截：非「适配」插件按 A 会弹确认框，默认选中「取消」；明确不适配需要手动选择「仍要下载」二次确认。
+- 诊断页新增「插件固件适配」检查；关于页显示当前固件与适配摘要（哪些适配/注意/不适配）。
+- 完整 13 条表、依据 URL、核对日期（2026-12-20）与数据差异备注见 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)。
+
+## 截图
+
+### 中文
+| 推荐列表（适配徽章） | 详情（声明范围与依据） | 安装前拦截 |
+| --- | --- | --- |
+| ![](docs/screenshots/zh/03-recommend-compat.png) | ![](docs/screenshots/zh/04-detail-compat.png) | ![](docs/screenshots/zh/07-compat-confirm.png) |
+| 下载完成确认框 | fix.txt 导出引导 | 关于页（固件与适配摘要） |
+| ![](docs/screenshots/zh/06-job-dialog.png) | ![](docs/screenshots/zh/08-fix-ums.png) | ![](docs/screenshots/zh/11-about.png) |
+
+更多截图见 [`docs/screenshots/zh/`](docs/screenshots/zh/)，英文 [`docs/screenshots/en/`](docs/screenshots/en/)，俄文 [`docs/screenshots/ru/`](docs/screenshots/ru/)。
 
 ## 安装
 
-1. 获取 `PluginManager.nro`（Release 资产或自行编译）。
-2. 拷到卡上：`sdmc:/switch/PluginManager.nro`。
-3. 相册 → hbmenu → 运行；也可用 Atmosphère title override 从主界面启动。
+1. 从 [Releases](https://github.com/niufox/SwitchPluginManager/releases/latest) 下载 `PluginManager.nro`（同页提供 `.sha256` 校验文件）。
+2. 把 `PluginManager.nro` 放到 SD 卡：`sdmc:/switch/PluginManager.nro`。
+3. 在 Atmosphère 环境下通过 hbmenu 启动；覆盖菜单/系统模块功能需要已安装 `nx-ovlloader` 与 Ultrahand。
 
-备份目录：`sdmc:/switch/PluginManager/backup/`；崩溃报告导出：`sdmc:/switch/PluginManager/crash_<报告名>.txt`。
+## 按键
 
----
+| 页面 | 按键 |
+| --- | --- |
+| 通用 | `L/R` 切换标签页；`+` 退出；关于/诊断列表 `Y` 切换语言（诊断页 `Y` 导出 fix.txt） |
+| 已安装 / 推荐 | `↑/↓` 选择条目；`A` 进入详情；`X` 检查更新 |
+| 详情 | `A` 安装/下载（已安装系统模块为启用/停用）；`B` 返回；推荐详情 `X` 清理缓存；诊断详情 `X` 一键修复；崩溃详情 `A` 查看 |
+| 后台任务完成弹框 | `A` 立即安装；`B` 稍后（保留缓存） |
+| 修复 / 引导弹框 | `A` 确认（重启到 hekate）；`B` 取消/关闭；不适配确认框 `←/→` 切换、默认取消 |
 
-## 编译
+触摸屏同样可用：点侧栏切页、点列表项看详情、点底部键位等同按键、点弹框按钮。
 
-### GitHub Actions（推荐）
+## 诊断项一览（12 项）
 
-`push` 到 `main` 或手动 `workflow_dispatch` 触发 `.github/workflows/build.yml`：容器 `devkitpro/devkita64:latest`，先跑宿主单测 `tools/net_test.cpp`（26 项断言），再 `make -j` 产出 `PluginManager.nro` 并上传 artifact `PluginManager-nro`。仓库需自动安装 `switch-curl` / `switch-mbedtls`。
+1. 大气层主包（package3 日期与当前固件）
+2. fusee.bin 注入（与 package3 的时间差）
+3. hbl.nsp / hbmenu.nro（是否缺失、是否比 package3 旧）
+4. exefs_patches 补丁（目录日期；已装 sys-patch 时可一键停用旧目录）
+5. 引导准备（reboot_payload.bin 与 bootwait=15）
+6. 系统模块（启用/停用数量）
+7. 游戏内容 NCA（数量、总大小、0 字节数量与受影响文件清单）
+8. SD 剩余空间（含可清理残留列表）
+9. DNS 拦截规则（dns_mitm_startup.log）
+10. 崩溃报告（数量、备份清理、查看详情）
+11. 插件固件适配（已安装插件中对当前固件不适配/需注意的项）
+12. 错误码对照表（2145-0001、2016-1601 等排查参考）
 
-### 本地 devkitPro
+## 从源码构建
+
+依赖 [devkitPro](https://devkitpro.org/) 的 `devkitA64`、`libnx`、`switch-curl`、`switch-mbedtls`、`switch-zlib`：
 
 ```bash
-sudo dkp-pacman -S switch-dev switch-curl switch-mbedtls
 export DEVKITPRO=/opt/devkitpro
-./build.sh            # 或 make -j
-# 宿主单测（任意 g++）
+make -j$(nproc)
+# 产物：PluginManager.nro
+```
+
+宿主侧单元测试（无需 devkitPro）：
+
+```bash
 g++ -std=c++17 -Wall -Wextra -Isource tools/net_test.cpp source/ghjson.cpp -o /tmp/net_test && /tmp/net_test
 ```
 
-改了 `source/strings.cpp` / `source/app.cpp` 中出现的汉字后需重新生成字库：
+推送 `main` 后 GitHub Actions（`.github/workflows/build.yml`）会自动运行宿主测试、编译并上传 `PluginManager-nro` 构建产物。
 
-```bash
-pip install pillow
-python3 tools/gen_font.py     # 重新生成 source/font_data.cpp
-```
+截图由宿主渲染桩生成（仅用于文档展示，不参与 NRO 构建）：`tools/gen_font.py` 从系统 Arial Unicode 生成 `source/font_data.cpp`，`docs/screenshots/` 与 `preview/` 中的图片由同一套 `source/app.cpp` 绘制。
 
----
+## 目录说明
 
-## 维护插件数据库
+- `source/app.cpp`：界面、输入、后台任务、诊断/修复、fix.txt 导出
+- `source/net.cpp` / `net.h`：curl 网络层、镜像探测与排序、Range 续传、config.ini
+- `source/ghjson.cpp`：极简 GitHub Releases JSON 解析
+- `source/compat.cpp` / `compat.h`：13 条插件×固件适配数据与版本比较
+- `source/strings.cpp` / `strings.h`：中/英/俄三语文案与数据库（13 个推荐插件）
+- `source/unzip.cpp`：ZIP 解压（支持选择性解压与旧文件备份）
+- `docs/COMPATIBILITY.md`：适配表依据、核对日期与备注
+- `docs/REVIEW-3.1.md`、`docs/reviews/`：3.1.0 阶段评审记录
+- `preview/`：17 张 3.2.0 预览图（与 `docs/screenshots/` 同源）
 
-全部数据在 `source/strings.cpp` 的 `kDb[]`，一条一个插件：
+## 致谢
 
-```cpp
-{ "420000000000000B",                  // Title ID（工具类留空串）
-  "sys-patch",                         // 显示名
-  "1.6.3.0",                           // 兜底最新版本
-  "2026-10-19",                        // 最新发布日期
-  "https://github.com/Impeeza/sys-patch",
-  { "中文简介", "English desc", "Русский" },
-  KIND_SYSMOD,                         // KIND_SYSMOD / KIND_OVERLAY / KIND_TOOL
-  1,                                   // 1 = 推荐必装
-  0x4176E9, 0x284A96, 0x0E1430 },      // RGB24 图标色（仅蓝色系低饱和明度阶）
-```
+- [devkitPro](https://devkitpro.org/) / [libnx](https://github.com/switchbrew/libnx) / switch-curl / mbedTLS / zlib
+- [Atmosphere-NX](https://github.com/Atmosphere-NX/Atmosphere)、[hekate](https://github.com/CTCaer/hekate)
+- 所有被管理的插件与工具作者（sys-patch、nx-ovlloader、Ultrahand、sys-clk、MissionControl、Status-Monitor、ReverseNX-RT、sys-ftpd、ftpd、DBI、JKSV 等）
 
-联网后最新版本由 GitHub Release 实时覆盖，`kDb` 中的版本仅作离线兜底。改完记得跑 `tools/gen_font.py`。
+## 免责声明
 
----
-
-## 已实现 / 验证与已知限制
-
-已验证：
-
-- 宿主端单元测试：`net_test` 26/26 通过（JSON 空格 / 紧凑 / 混合空白 / 代理对 / 转义 / 错误 JSON / API message / `netCleanTag`）
-- 宿主端整套 UI 渲染（libnx 桩）1280×720 截图 14 张，位于 `preview/`，中 / 英 / 俄界面无重叠、无截断
-- GitHub Actions 实际编译产出 3.1.0 的 `PluginManager.nro`
-
-已知限制 / 待真机验证：
-
-- **重启到 hekate 与联网下载需在真机实测**（宿主无法模拟 `bpc:ams` / `spsm` 与真实网络）；若重启失败，界面会 toast 错误码
-- **TLS 证书校验关闭**：Switch 无系统 CA 库，当前未内置根证书（3.2 评估）。请知悉中间人风险
-- 下载 / 检查更新在主线程同步执行（applet 模式下内存吃紧，线程化列入 3.2）；大文件下载期间界面不响应按键
-- 崩溃 `.bin` 仅做字符串抽取与模式匹配，不解析内部结构
-- 版本号不做 NPDM 二进制解析，以「文件日期 + 40 天 < 数据库日期」作为可能过期的启发式提示
-- 图形化回滚界面未做：旧文件备份在 `switch/PluginManager/backup/`，需手动拷回
-
----
-
-## 目录
-
-```
-source/
-  app.cpp                 UI 与业务逻辑（五页、热区、确认框、诊断、崩溃）
-  net.h / net.cpp         网络层（GET 文本 / 下载 / 镜像回退 / 原子落盘）
-  ghjson.h / ghjson.cpp   零依赖 JSON DOM 解析（GitHub Release）
-  unzip.h / unzip.cpp     安全解压（路径校验 / 备份 / 单根目录剥离）
-  strings.h / strings.cpp 三语文案 + 插件数据库（kDb）
-  font.h / font.cpp       位图字体渲染（UTF-8、按词换行）
-  font_data.cpp           自动生成的字库（勿手改）
-tools/
-  net_test.cpp            宿主单测（JSON / 版本标签）
-  gen_font.py             从系统字体生成 font_data.cpp
-docs/
-  REVIEW-3.1.md           七角色评审汇总纪要（3.1.0 依据）
-  reviews/                项目经理 / UI / 程序员 / 玩家 / NS 工程师 / 任天堂程序员 / 插件工程师原始评审
-preview/                  1280×720 宿主渲染预览图（14 张）
-.github/workflows/build.yml
-Makefile / build.sh / icon.jpg
-```
+本软件按「现状」提供，不附带任何明示或暗示的担保（详见 [LICENSE](LICENSE)）。修改系统文件、覆盖插件与补丁存在风险；本应用在覆盖前会备份旧文件，但仍请在操作前自行备份 SD 卡。请仅用于你合法拥有的设备与软件。

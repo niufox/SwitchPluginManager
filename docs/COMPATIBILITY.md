@@ -1,0 +1,53 @@
+# 插件 × 固件适配表 / Plugin × Firmware Compatibility
+
+核对日期 / Checked: **2026-12-20**  
+当前应用内置核对环境 / Reference environment: **Atmosphère 1.12.3 + 固件 23.6.0 + hekate 6.5.6 / Nyx 1.9.5 + sys-patch 1.6.3.0 + Ultrahand 2.6.5 + nx-ovlloader 2.0.4**
+
+> 原则：只记录各项目 **README / GitHub Release 说明中明确声明** 的支持范围。没有声明的诚实标为「未声明（未验证）」，不做猜测；应用内数据位于 `source/compat.cpp`，与 `source/strings.cpp` 的 `kDb` 13 条一一对应。
+
+## 判定规则 / Rules
+
+| 状态 | 颜色 | 含义 |
+| --- | --- | --- |
+| 适配 / fit | 强调蓝 | 声明范围包含当前固件 |
+| 注意 / note | `#F4B57E` | 在范围内，但项目说明有使用前提/注意事项 |
+| 不适配 / unsupported | `#D31636` | 明确超出声明范围（例如声明最高支持 21.0.0，当前 23.6.0） |
+| 未验证 / unverified | 灰 | 项目未声明固件支持范围 |
+
+- 版本比较按数字逐段进行（`23.6.0` < `23.10.0`），实现见 `source/compat.cpp` 的 `compatVerCmp`。
+- 推荐页：不适配的条目沉底并置灰；已安装页：不兼容项名称与状态标红；详情页显示「适配固件：声明范围 ｜ 当前固件」、注意事项与依据链接。
+- 安装前拦截：任一非「适配」状态按 A 安装时，会弹出确认框「仍要下载吗？（默认取消）」；明确不适配需手动选择「仍要下载」二次确认。
+- 诊断页第 11 项「插件固件适配」会列出已安装但不适配/需注意的插件，未验证项单独说明但不判异常。
+
+## 13 条适配表 / Full table (13 entries)
+
+| # | 插件 | 应用内版本 | 声明固件范围 | 23.6.0 结论 | 依据（README / release note） |
+| --- | --- | --- | --- | --- | --- |
+| 1 | sys-patch | 1.6.3.0 | 未声明 | 未验证 | [v1.6.3.0 release](https://github.com/Impeeza/sys-patch/releases/tag/v1.6.3.0)：运行时补丁，fs/es 每次固件更新需新补丁，ldr 随 Atmosphère 更新；该 release 提到固件 22.0.0 的 am hbxfix 修正 |
+| 2 | nx-ovlloader | 2.0.4 | ≥ 16.0.0 | 适配 | [README](https://github.com/ppkantorski/nx-ovlloader)：标题 "HOS 16.0.0+"，正文要求 Atmosphère（并提到 HOS 9.0.0+ 的旧说明，取标题下限 16.0.0） |
+| 3 | Ultrahand Overlay | 2.6.5 | ≥ 16.0.0 | 适配 | [README](https://github.com/ppkantorski/Ultrahand-Overlay)：标题 "HOS 16.0.0+" |
+| 4 | sys-clk | 2.0.2 | 未声明 | 未验证 | [2.0.2 release](https://github.com/retronx-team/sys-clk/releases/tag/2.0.2)：仅写 "recompiled for support on the latest firmwares"，未写具体固件号 |
+| 5 | MissionControl | 0.16.2 | ≤ 23.6.0 | 注意 | [v0.16.2 release](https://github.com/ndeadly/MissionControl/releases/tag/v0.16.2)："adds support for firmware 23.6.0"；旧版在 23.x 上不保证可用 |
+| 6 | Status Monitor | 1.4.1 | 未声明 | 未验证 | [README](https://github.com/masagrator/Status-Monitor-Overlay)：仅说明 FW < 5.0.0 时部分监控项不可用，无上限 |
+| 7 | ReverseNX-RT | 2.2.1 | 未声明 | 未验证 | [2.2.1 release](https://github.com/masagrator/ReverseNX-RT/releases/tag/2.2.1)：声明兼容 Atmosphère 1.10.0+（含 1.12.3），需 SaltyNX 1.6.0+；未声明固件范围 |
+| 8 | sys-ftpd | 3.1.0（见备注） | ≤ 19.0.0 | 不适配 | [cathery/sys-ftpd v1.0.5 release](https://github.com/cathery/sys-ftpd/releases/tag/1.0.5)：声明适配到 Atmosphere/FW 19.0.0，更高固件未声明 |
+| 9 | ftpd | 3.2.1 | ≤ 21.0.0 | 不适配 | [v3.2.1 release](https://github.com/mtheall/ftpd/releases/tag/v3.2.1)：为 Switch 21.0.0 更新重新编译；更高固件未声明 |
+| 10 | DBI | 800 | 未声明 | 未验证 | [README](https://github.com/rashevskyv/dbi) 未声明固件范围 |
+| 11 | JKSV | — | 未声明 | 未验证 | [README](https://github.com/J-D-K/JKSV) 与 release notes 未声明固件范围 |
+| 12 | ovlSysmodules | 2.0 | 未声明 | 未验证 | 原仓库 `Impeeza/ovlSysmodules` 在 GitHub API 返回 404，无法核对官方说明 |
+| 13 | fs-patch | 1.0.0 | 未声明 | 未验证 | 无官方 GitHub 仓库/release，通常随 CFW 整合包附带 |
+
+### 数据核对备注 / Notes on data discrepancies
+
+- **sys-ftpd**：应用数据库条目显示版本 `3.1.0`（2024-11-17），但 `cathery/sys-ftpd` 在 GitHub 上最新公开 release 为 `v1.0.5`（2024-11-06，声明支持到 FW 19.0.0）。适配表按可核对到的官方 release 结论记为「不适配 23.6.0」；如需实际使用请以项目仓库最新说明为准。
+- **ovlSysmodules**：原数据库仓库地址当前 404，故标为「未验证」，来源链接保留以便后续复核。
+- 未声明范围的插件并非一定不能用，只是项目方没有给出可核对的固件区间；应用不会把它们判为「不适配」。
+
+## 应用内如何呈现 / How it appears in the app
+
+1. **推荐页 / 已安装页**：每行有适配徽章（适配=强调蓝、注意=`#F4B57E`、不适配=`#D31636`、未验证=灰）。推荐页按「适配/注意 → 未验证 → 不适配」排序，不适配沉底并置灰。
+2. **详情页**：新增一行「适配固件：声明范围 ｜ 当前固件」，下方为注意事项与「依据：<URL>（核对日期）」。
+3. **安装前拦截**：按 A 安装非「适配」插件时弹确认框，默认选中「取消」；明确不适配需要用户手动选「仍要下载」二次确认。
+4. **诊断页**：第 11 项「插件固件适配」列出已安装但不适配/需注意的插件；未验证项单独说明，不判异常。
+5. **关于页**：显示当前固件与「适配 N · 注意 N · 不适配 N · 未验证 N」摘要，并列出不适配/注意的插件名。
+6. **fix.txt**：导出文件末尾附完整 13 条适配结论与来源，便于交给 AI 时一并参考。

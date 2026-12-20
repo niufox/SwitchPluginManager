@@ -96,7 +96,7 @@ static std::string stripRoot(const std::string& name, const std::string& root)
 }
 
 bool zipExtract(const std::string& zipPath, const std::string& destRoot, UnzipResult* out,
-                const std::string& backupRoot)
+                const std::string& backupRoot, const std::vector<std::string>* onlyFiles)
 {
     if (out) { *out = UnzipResult(); }
     FILE* f = fopen(zipPath.c_str(), "rb");
@@ -181,6 +181,11 @@ bool zipExtract(const std::string& zipPath, const std::string& destRoot, UnzipRe
         const ZipEntry& e = ents[n];
         std::string rel = stripRoot(e.name, commonRoot);
         if (rel.empty()) continue;
+        if (onlyFiles && !endsWithSlash(rel)) {
+            bool want = false;
+            for (size_t k = 0; k < onlyFiles->size(); k++) if ((*onlyFiles)[k] == rel) { want = true; break; }
+            if (!want) continue;
+        }
         std::string target = destRoot + "/" + rel;
         if (endsWithSlash(rel)) {
             mkpath(target);

@@ -10,6 +10,7 @@ namespace {
 struct JVal {
     enum Type { NUL, BOO, NUM, STR, ARR, OBJ } type = NUL;
     std::string str;
+    unsigned long long num = 0;
     std::vector<JVal> arr;
     std::vector<std::pair<std::string, JVal>> obj;
 
@@ -113,13 +114,21 @@ struct Parser {
         return false;
     }
 
-    bool parseNumber()
+    bool parseNumber(JVal& v)
     {
         size_t q = p;
         if (p < s.size() && (s[p] == '-' || s[p] == '+')) p++;
         while (p < s.size() && ((s[p] >= '0' && s[p] <= '9') || s[p] == '.' || s[p] == 'e' || s[p] == 'E' ||
                                 s[p] == '+' || s[p] == '-')) p++;
         if (p == q) { err = true; return false; }
+        // 整数部分（资产 size 是整数；足够用）
+        unsigned long long n = 0;
+        size_t k = q;
+        if (k < p && (s[k] == '-' || s[k] == '+')) k++;
+        for (; k < p && s[k] >= '0' && s[k] <= '9'; k++) {
+            if (n < 0xFFFFFFFFFFFFFFFFULL / 10ULL) n = n * 10ULL + (unsigned long long)(s[k] - '0');
+        }
+        v.num = n;
         return true;
     }
 
@@ -182,7 +191,7 @@ struct Parser {
             v.type = JVal::NUL; p += 4; ok = true;
         } else {
             v.type = JVal::NUM;
-            ok = parseNumber();
+            ok = parseNumber(v);
         }
         depth--;
         if (!ok) err = true;
@@ -262,6 +271,8 @@ bool ghParseRelease(const std::string& js, ReleaseInfo* out)
             if (u.empty()) continue;
             AssetInfo ai;
             ai.url = u;
+            const JVal* szv = a.find("size");
+            if (szv && szv->type == JVal::NUM) ai.size = szv->num;
             ai.name = getStr(a.find("name"));
             if (ai.name.empty()) {
                 size_t sl = u.find_last_of('/');

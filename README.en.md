@@ -1,0 +1,178 @@
+# Switch Plugin Manager
+
+[![Release](https://img.shields.io/github/v/release/niufox/SwitchPluginManager)](https://github.com/niufox/SwitchPluginManager/releases)
+[![Build](https://github.com/niufox/SwitchPluginManager/actions/workflows/build.yml/badge.svg)](https://github.com/niufox/SwitchPluginManager/actions/workflows/build.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-4176E9.svg)](LICENSE)
+
+[简体中文](README.md) | **English** | [Русский](README.ru.md)
+
+A Nintendo Switch homebrew plugin manager written in pure libnx C++: manage installed plugins / overlays / tools and sysmodules, check and install recommended plugins online, reboot into hekate, and run CFW diagnostics with one-key fixes and fix.txt export.
+
+- Releases / updates: <https://github.com/niufox/SwitchPluginManager/releases>
+- Current version: **v3.2.0** (MIT License)
+
+![Installed](docs/screenshots/en/01-installed.png)
+![Job dialog](docs/screenshots/en/05-job-dialog.png)
+![Diagnostics](docs/screenshots/en/07-diag.png)
+
+## What's new in v3.2.0
+
+### 1. Background download + install prompt
+- Downloads and installs run on a background thread (libnx `threadCreate`, 0x40000 stack); you can keep browsing and switching tabs.
+- A bottom job bar appears only while a background job is active: plugin name, phase (fetch release → downloading → waiting → installing), progress/size, current route (`route: direct` / mirror domain), percent and progress bar; failures turn into a red error bar.
+- When the download finishes a dialog asks: **A = Install now** / **B = Later** (keep the cache; reinstall or clean it from the Recommend detail page later).
+- Cache lives in `switch/PluginManager/cache/<key>/` (`meta.ini` + package). Recommend detail shows cached version/size/route and supports `X` to clean the cache.
+- Quitting (or `+`) cancels the background job safely and joins the thread (the `.part` file is kept for resume).
+
+### 2. Faster networking in China (measured mirrors / probing / fallback / resume)
+- Candidate routes are probed first (HTTPS Range 0–1023, 3.5 s timeout, API 4 s), usable routes are sorted by latency; direct-first is configurable. Bad mirrors (download/API failures) are demoted; if all fail, a combined error is shown.
+- `.part` files resume across mirrors with **Range**; if a server ignores Range the download restarts from 0; successful files replace the target atomically. 600 s total / 25 s low-speed / 6 redirects.
+- Config file `sdmc:/switch/PluginManager/config.ini` (a commented default template is created on first run):
+  ```ini
+  mirrors=1
+  direct_first=1
+  custom_mirrors=
+  ```
+  - `mirrors=0` disables mirrors (direct only); `direct_first=1` puts direct first, `0` prefers mirrors.
+  - `custom_mirrors=` accepts comma/semicolon-separated prefixes (e.g. `https://gh-proxy.com/`); custom entries always come first.
+- The About page shows network config, available mirrors and config path in all three languages.
+
+**Measured on 2026-12-20 with curl (test asset 177,416 bytes, sha256 prefix `089ecb8c`):**
+
+| Mirror prefix | Asset download | API proxy | Verdict |
+| --- | --- | --- | --- |
+| `https://gh-proxy.com/` | ~0.9–1.5 s | works | Enabled by default (apiCap) |
+| `https://gh-proxy.org/` | ~1.1–1.5 s (occasional timeout) | works | Enabled by default (apiCap) |
+| `https://gh.ddlc.top/` | ~1.3 s | fails (404) | Enabled by default (assets only) |
+| `https://ghproxy.net/` | ~1.6–2.5 s | fails (403) | Enabled by default (assets only) |
+| Direct `github.com` | 177 KB in ~18 s, one 30 s timeout | fast | Fallback / configurable first |
+| `ghfast.top`, `hub.gitmirror.com` | DNS failure | — | Not bundled |
+| `github.moeyy.xyz`, `gh.llkk.cc` | timeout | — | Not bundled |
+| `ghproxy.cc` | connection failed | — | Not bundled |
+| `ghproxy.homeboyc.cn` | 403 | — | Not bundled |
+| `api.kkgithub.com` | expired cert / 403 rate limit | fails | Not bundled |
+
+### 3. Diagnostics: fix what can be fixed
+Diagnostics now has 12 items (including new “Boot prep” and “Plugin firmware fit”). **Only items the app can repair automatically show an action key.** Every fix backs up old files to `sdmc:/switch/PluginManager/backup/` first, runs on a background thread, then rescans diagnostics and shows a toast.
+
+| Diagnostic | Fixable when | Key | How it is implemented |
+| --- | --- | --- | --- |
+| hbl.nsp / hbmenu.nro missing or > 60 days older than package3 | always | `X One-key fix` | Fetches the latest `Atmosphere-NX/Atmosphere` release, downloads `atmosphere-*.zip` in the background (mirrors/resume), selectively extracts `atmosphere/hbl.nsp` and `hbmenu.nro` via unzip, backs up old files to `backup/atmo_fix/hbl/` |
+| fusee.bin missing or > 7 days apart from package3 | always | `X One-key fix` | Downloads the `fusee.bin` asset of the same Atmosphere release, backs up to `backup/atmo_fix/fusee/bootloader/payloads/fusee.bin`, atomically replaces `bootloader/payloads/fusee.bin` |
+| exefs_patches missing / > 60 days older than package3 | sys-patch installed and folder exists | `X One-key fix` | Moves `atmosphere/exefs_patches` to `backup/atmo_fix/exefs_patches_<timestamp>` (leaving patches to sys-patch); otherwise only a sigpatches search hint, no button |
+| Zero-byte NCA | cleanable leftovers exist (`dl` or cache `.part/.pmtmp`) | `X One-key fix` | Cleans `switch/PluginManager/dl` and `.part/.pmtmp` in `cache`, frees space; detail lists affected NCA files and advises deleting/re-copying from a PC or reinstalling with DBI |
+| Low SD free space (< 2 GB) | cleanable leftovers exist | `X One-key fix` | Same cleanup; detail lists cleanable items and sizes; advice only when nothing is cleanable |
+| reboot_payload.bin missing/bad size or bootwait != 15 | a usable hekate payload exists on SD (`hekate*.bin` / `payload.bin` / `update.bin`, etc.) | `X One-key fix` | Reuses `preparePayloadFile()`: backup old file → write `atmosphere/reboot_payload.bin` → write `bootwait=15` to `bootloader/hekate_ipl.ini`; hint only when no payload source exists |
+| Crash reports | `g_crash` non-empty | `X One-key fix` | Backs up each report to `backup/crash/<original relative path>` before deleting; `A` still views details |
+| package3 missing | not auto-fixable | no button | Explains why and suggests re-copying Atmosphère or using hekate UMS |
+| Sysmodules / DNS rules / error-code table | not auto-fixable | no button | Info items with next steps |
+| Plugin firmware fit | not auto-fixable | no button | Lists installed unsupported / caution plugins with disable or replace advice |
+
+### 4. Export fix.txt + AI-guided repair
+- Press `Y` on the Diagnostics tab to export `sdmc:/fix.txt` (UTF-8 plain text, Markdown-friendly). A guide dialog then offers **A = reboot straight to hekate (USB mass storage mode)** / **B = close**, telling you to connect the SD card to a PC (or hekate → Tools → USB Mass Storage) and hand `fix.txt` to an AI such as Doubao / WorkBuddy / Claude / Codex to repair the drive.
+- `fix.txt` starts with a bilingual (EN/ZH) prompt for the AI, then includes:
+  - generic model, **redacted serial (never collected)**, firmware, PluginManager version, generation date;
+  - dates/sizes of `package3` / `fusee.bin` / `hbl.nsp` / `hbmenu.nro` / `reboot_payload.bin` / `hekate_ipl.ini` / `exefs_patches`, plus a `hekate_ipl.ini` summary (bootwait, sections);
+  - installed sysmodules with enabled/disabled state, overlays / NRO tools list;
+  - all 12 diagnostic results, advice, fix availability and affected-file lists;
+  - crash summary (Title ID / advice / raw snippet);
+  - SD free space, zero-byte NCA list, cleanable leftovers;
+  - all 13 plugin × firmware compatibility verdicts with sources.
+
+### 5. Footer hint and update check
+- Footer hint: `L/R switch tabs   ↑/↓ move selection   A open   X check updates`, with `+ exit` on the right (zh / ru synchronized).
+- About page shows the update source: `https://github.com/niufox/SwitchPluginManager/releases`.
+- `X check updates` checks installed plugins and also the latest GitHub Releases version of this app itself; when a newer version exists, About and the toast show `New PluginManager release vX.Y.Z: <url>`.
+
+### 6. Plugin × firmware compatibility table
+Built-in data for 13 plugins (`source/compat.cpp`). At runtime the app reads the firmware version (e.g. `23.6.0`) and classifies each plugin as **fit / note / unsupported / unverified**.
+- Recommend and Installed rows show a compatibility badge (fit = accent blue, note = `#F4B57E`, unsupported = `#D31636`, unverified = grey). Recommend sinks unsupported entries to the bottom and dims them; Installed turns incompatible names red.
+- Detail shows `Supported firmware: declared range | current`, caveats and the source link with check date.
+- Install gate: pressing A on a non-“fit” plugin opens a confirm dialog with **Cancel selected by default**; explicitly unsupported plugins require manually choosing “Download anyway” as a second confirmation.
+- Diagnostics has a “Plugin firmware fit” check; About shows current firmware plus a fit/note/unsupported summary.
+- Full 13-row table, source URLs, check date (2026-12-20) and data discrepancy notes: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
+
+## Screenshots
+
+| Recommend (badges) | Detail (range & source) | Install gate |
+| --- | --- | --- |
+| ![](docs/screenshots/en/02-recommend.png) | ![](docs/screenshots/en/03-detail-note.png) | ![](docs/screenshots/en/04-detail-bad.png) |
+| Job dialog | fix.txt guide | About (firmware & fit summary) |
+| ![](docs/screenshots/en/05-job-dialog.png) | ![](docs/screenshots/en/06-fix-ums.png) | ![](docs/screenshots/en/08-about.png) |
+
+More: [`docs/screenshots/en/`](docs/screenshots/en/), [`docs/screenshots/zh/`](docs/screenshots/zh/), [`docs/screenshots/ru/`](docs/screenshots/ru/).
+
+## Installation
+
+1. Download `PluginManager.nro` from [Releases](https://github.com/niufox/SwitchPluginManager/releases/latest) (a `.sha256` file is attached).
+2. Copy it to `sdmc:/switch/PluginManager.nro` on your SD card.
+3. Launch it from hbmenu under Atmosphère. Overlay and sysmodule management require `nx-ovlloader` and Ultrahand.
+
+## Controls
+
+| Screen | Buttons |
+| --- | --- |
+| Global | `L/R` switch tabs; `+` exit; `Y` cycles language on About / Diagnostics list (on Diagnostics `Y` exports fix.txt) |
+| Installed / Recommend | `↑/↓` select; `A` open detail; `X` check updates |
+| Detail | `A` install/download (enable/disable for installed sysmodules); `B` back; `X` clean cache in Recommend detail; `X` one-key fix in Diagnostics detail; `A` view crash report |
+| Job finished dialog | `A` install now; `B` later (cache kept) |
+| Fix / guide dialogs | `A` confirm (reboot to hekate); `B` cancel/close; firmware confirm dialog `←/→` to switch, cancel is default |
+
+Touch works too: tap the sidebar to switch tabs, tap rows for details, tap footer keys like buttons, tap dialog buttons.
+
+## Diagnostics (12 items)
+
+1. Atmosphère package (package3 date and current firmware)
+2. fusee.bin payload (age gap vs package3)
+3. hbl.nsp / hbmenu.nro (missing or older than package3)
+4. exefs_patches (folder date; one-key disable when sys-patch is installed)
+5. Boot prep (reboot_payload.bin and bootwait=15)
+6. Sysmodules (enabled/disabled counts)
+7. Game content NCA (count, total size, zero-byte count and affected files)
+8. SD free space (with cleanable leftovers)
+9. DNS redirection rules (dns_mitm_startup.log)
+10. Crash reports (count, backup & clean, view details)
+11. Plugin firmware fit (installed plugins unsupported / caution on this firmware)
+12. Error-code reference table (2145-0001, 2016-1601, etc.)
+
+## Build from source
+
+Requires devkitPro `devkitA64`, `libnx`, `switch-curl`, `switch-mbedtls`, `switch-zlib`:
+
+```bash
+export DEVKITPRO=/opt/devkitpro
+make -j$(nproc)
+# output: PluginManager.nro
+```
+
+Host unit tests (no devkitPro needed):
+
+```bash
+g++ -std=c++17 -Wall -Wextra -Isource tools/net_test.cpp source/ghjson.cpp -o /tmp/net_test && /tmp/net_test
+```
+
+Pushing to `main` triggers GitHub Actions (`.github/workflows/build.yml`): host tests, build, and upload of the `PluginManager-nro` artifact.
+
+Screenshots are rendered by a host stub for documentation only (not part of the NRO build): `tools/gen_font.py` generates `source/font_data.cpp` from system Arial Unicode, and both `docs/screenshots/` and `preview/` are drawn by the same `source/app.cpp`.
+
+## Repository layout
+
+- `source/app.cpp`: UI, input, background jobs, diagnostics/fixes, fix.txt export
+- `source/net.cpp` / `net.h`: curl layer, mirror probing/sorting, Range resume, config.ini
+- `source/ghjson.cpp`: tiny GitHub Releases JSON parser
+- `source/compat.cpp` / `compat.h`: 13 compatibility entries and version comparison
+- `source/strings.cpp` / `strings.h`: zh/en/ru strings and database (13 recommended plugins)
+- `source/unzip.cpp`: ZIP extraction (selective extraction and backup)
+- `docs/COMPATIBILITY.md`: compatibility sources, check date and notes
+- `docs/REVIEW-3.1.md`, `docs/reviews/`: 3.1.0 review archive
+- `preview/`: 17 preview images for 3.2.0
+
+## Credits
+
+- [devkitPro](https://devkitpro.org/) / [libnx](https://github.com/switchbrew/libnx) / switch-curl / mbedTLS / zlib
+- [Atmosphere-NX](https://github.com/Atmosphere-NX/Atmosphere), [hekate](https://github.com/CTCaer/hekate)
+- All plugin and tool authors (sys-patch, nx-ovlloader, Ultrahand, sys-clk, MissionControl, Status-Monitor, ReverseNX-RT, sys-ftpd, ftpd, DBI, JKSV, etc.)
+
+## Disclaimer
+
+Provided “as is”, without warranty of any kind (see [LICENSE](LICENSE)). Modifying system files and overwriting plugins/patches carries risk; old files are backed up before overwrite, but please back up your SD card yourself. Use only with devices and software you legally own.
