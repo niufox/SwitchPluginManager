@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-#define PM_VERSION "3.2.0"
+#define PM_VERSION "3.3.0"
 
 enum { LNG_ZH = 0, LNG_EN = 1, LNG_RU = 2, LNG_COUNT = 3 };
 
@@ -26,7 +26,7 @@ struct DbEntry {
     const char* asset_hint;          // 从 release 资产里挑文件时优先匹配的关键词（小写）
 };
 
-extern const DbEntry kDb[];
+extern DbEntry kDb[];   // 可被在线版本信息就地刷新 latest/date/url
 extern const int kDbCount;
 extern const char* const DB_DATE;
 
@@ -95,6 +95,9 @@ enum {
     // 3.3 新增：后台下载等待池
     S_WAIT_TITLE, S_WAIT_ADDED, S_WAIT_DUP, S_WAIT_EMPTY, S_WAIT_EMPTY_HINT,
     S_WAIT_CURRENT, S_WAIT_NONE, S_WAIT_QUEUED, S_WAIT_REMOVED, S_WAIT_REMOVE,
+
+    // 3.3 新增：在线实时版本检测 + 自更新
+    S_UPD_AUTO, S_SELFUPD_AVAIL, S_SELFUPD_ACT, S_SELFUPD_DONE, S_SELFUPD_FAIL, S_APP_UP_TO_DATE,
     S_COUNT
 };
 

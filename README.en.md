@@ -9,11 +9,17 @@
 A Nintendo Switch homebrew plugin manager written in pure libnx C++: manage installed plugins / overlays / tools and sysmodules, check and install recommended plugins online, reboot into hekate, and run CFW diagnostics with one-key fixes and fix.txt export, plus a built-in LAN MCP server that lets AI clients read and write the SD card.
 
 - Releases / updates: <https://github.com/niufox/SwitchPluginManager/releases>
-- Current version: **v3.2.0** (MIT License)
+- Current version: **v3.3.0** (MIT License)
 
 ![Installed](docs/screenshots/en/01-installed.png)
 ![Job dialog](docs/screenshots/en/05-job-dialog.png)
 ![Diagnostics](docs/screenshots/en/07-diag.png)
+
+## What's new in v3.3.0
+
+- **Live version detection for recommended plugins**: no more hard-coded version numbers. Latest versions and download assets are fetched from GitHub Releases in the background at startup and when idle (cache older than 30 min); falls back to `switch/PluginManager/cache/versions.txt` offline; the header shows refresh progress and `X` forces a full refresh.
+- **App update check + one-key self-update**: Plugin Manager compares its own Release in real time and shows a banner on the About tab; press `A` to download the latest `PluginManager.nro`, back up the old one to `switch/PluginManager/backup/` and replace itself. Exit and reopen to apply.
+- Live version data also drives the "update available" verdict on the Installed tab and online install in the Recommend detail page.
 
 ## What's new in v3.2.0
 

@@ -3,7 +3,7 @@
 
 const char* const DB_DATE = "2026-12-20";
 
-const DbEntry kDb[] = {
+DbEntry kDb[] = {
     // key(contents 目录 TID / 文件名), name, repo, 兜底最新版, 日期, 下载页, desc[zh,en,ru],
     // kind, essential, icon, color, asset_hint
     // 图标底色统一走 NEXUS 蓝系低饱和明度阶，不再使用彩虹高饱和色
@@ -193,9 +193,9 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
                          "In hekate: Tools → USB Mass Storage → pick SD; it mounts as a normal drive on PC.",
                          "В hekate: Tools → USB Mass Storage → SD; диск появится на ПК." },
 
-    /* S_ABOUT */      { "插件管家 3.2.0 · 纯 libnx 自制程序，无第三方 UI 依赖。版本信息来自各项目 GitHub Release；支持后台下载、完成提醒、多镜像自动回退与缓存重装，覆盖安装前自动备份旧文件。按 Y 切换中 / 英 / 俄。",
-                         "Plugin Manager 3.2.0 · pure libnx homebrew, no third-party UI. Versions come from GitHub Release; supports background downloads, install prompt, auto mirror fallback and cached reinstall; old files are backed up before overwrite. Press Y for 中文 / EN / RU.",
-                         "Менеджер плагинов 3.2.0 · homebrew на чистом libnx без сторонних UI. Версии из GitHub Release; есть фоновая загрузка, запрос на установку, автоповтор через зеркала и установка из кэша; старые файлы сохраняются в backup. Y — язык." },
+    /* S_ABOUT */      { "插件管家 · 纯 libnx 自制程序，无第三方 UI 依赖。推荐插件版本在线实时取自各项目 GitHub Release；支持本体更新检测与一键自更新、后台下载、等待池排队、多镜像自动回退与缓存重装，覆盖前自动备份旧文件。按 Y 切换中 / 英 / 俄。",
+                         "Plugin Manager · pure libnx homebrew, no third-party UI. Recommended plugin versions are fetched live from GitHub Releases; supports self-update, background downloads, wait pool, auto mirror fallback and cached reinstall; old files are backed up before overwrite. Press Y for 中文 / EN / RU.",
+                         "Менеджер плагинов · homebrew на чистом libnx без сторонних UI. Версии плагинов берутся онлайн из GitHub Release; есть самообновление, фоновая загрузка, очередь, автоповтор через зеркала и установка из кэша; старые файлы сохраняются в backup. Y — язык." },
     /* S_HELP */       { "覆盖菜单唤不出：确认 nx-ovlloader 已启用；Ultrahand 组合键是 L + ↓ + R（长按约 1 秒）。",
                          "Overlay not opening: make sure nx-ovlloader is enabled; Ultrahand combo is L + Down + R.",
                          "Оверлей не открывается: включите nx-ovlloader; комбинация L + вниз + R." },
@@ -304,9 +304,9 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
     /* S_HINT_DIAG */{ "L/R 标签页   ↑/↓ 条目   A 详情   X 重新扫描   Y 导出 fix.txt",
                          "L/R tabs   ↑/↓ items   A detail   X rescan   Y export fix.txt",
                          "L/R вкладки   ↑/↓ пункты   A подробнее   X перескан   Y экспорт fix.txt" },
-    /* S_HINT_ABOUT */{ "L/R 切换标签页   Y 语言",
-                         "L/R switch tabs   Y language",
-                         "L/R вкладки   Y язык" },
+    /* S_HINT_ABOUT */{ "L/R 切换标签页   Y 语言   X 检查更新（含本体）",
+                         "L/R switch tabs   Y language   X check updates (incl. app)",
+                         "L/R вкладки   Y язык   X проверить обновления (вкл. приложение)" },
 
     /* S_BG_STARTED */ { "已开始后台下载，可继续浏览", "Background download started; you can keep browsing", "Фоновая загрузка началась — можно продолжать просмотр" },
     /* S_BG_BUSY */    { "已有下载任务在进行：", "A download is already running: ", "Уже идёт загрузка: " },
@@ -496,9 +496,16 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
     /* S_WAIT_REMOVED */ { "已从等待池移除", "Removed from wait list", "Удалено из очереди" },
     /* S_WAIT_REMOVE */ { "移除", "remove", "убрать" },
 
+    /* S_UPD_AUTO */ { "正在获取最新版本", "Fetching latest versions", "Получение последних версий" },
+    /* S_SELFUPD_AVAIL */ { "发现新版本", "Update available", "Доступно обновление" },
+    /* S_SELFUPD_ACT */ { "按 A 下载并自动更新（完成后退出重开）", "Press A to download and update (exit and reopen after)", "Нажмите A, чтобы скачать и обновить (потом перезапустите)" },
+    /* S_SELFUPD_DONE */ { "插件管家已更新，请退出后重新打开", "Plugin Manager updated, exit and reopen", "Plugin Manager обновлён, перезапустите" },
+    /* S_SELFUPD_FAIL */ { "自动更新失败", "Self-update failed", "Ошибка самообновления" },
+    /* S_APP_UP_TO_DATE */ { "已是最新版本", "Already up to date", "Установлена последняя версия" },
+
 };
 
 
-static_assert((int)S_COUNT == 209, "SZ enum count changed: update strings.cpp");
+static_assert((int)S_COUNT == 215, "SZ enum count changed: update strings.cpp");
 static_assert(sizeof(SZ) / sizeof(SZ[0]) == (size_t)S_COUNT, "SZ rows != S_COUNT");
 static_assert(sizeof(kDb) / sizeof(kDb[0]) == 13, "kDb count changed");

@@ -9,11 +9,17 @@
 一个纯 libnx C++ 编写的 Nintendo Switch 自制插件管家：管理已安装插件/覆盖菜单/工具与系统模块，在线检查与安装推荐插件，重启引导到 hekate，提供 CFW 诊断、一键修复与 fix.txt 导出，还内置局域网 MCP 服务器让 AI 客户端直接读写 SD 卡。
 
 - 更新地址 / Releases：<https://github.com/niufox/SwitchPluginManager/releases>
-- 当前版本：**v3.2.0**（MIT License）
+- 当前版本：**v3.3.0**（MIT License）
 
 ![已安装](docs/screenshots/zh/01-installed.png)
 ![后台下载](docs/screenshots/zh/05-job-bar.png)
 ![诊断一键修复](docs/screenshots/zh/10-diag-fix.png)
+
+## v3.3.0 新特性
+
+- **推荐插件版本实时检测**：不再依赖硬编码版本号，启动时和空闲时（缓存超 30 分钟）后台从 GitHub Releases 实时获取全部推荐插件最新版本与下载资产；离线时回退到 `switch/PluginManager/cache/versions.txt` 缓存；顶栏显示刷新进度，`X` 可随时手动全量刷新。
+- **本体更新检测 + 一键自更新**：实时比对插件管家自身 Release，有新版本时在「关于」页提示；按 `A` 下载最新 `PluginManager.nro`、自动备份旧版到 `switch/PluginManager/backup/` 并替换自身，完成后退出重开即可生效。
+- 实时版本数据同样驱动已安装页的「可更新」判定与推荐详情里的在线安装。
 
 ## v3.2.0 新特性
 

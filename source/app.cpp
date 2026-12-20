@@ -13,6 +13,8 @@
 #include <vector>
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <map>
 
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -110,6 +112,8 @@ static int  g_compatSel = 0;         // 0 = 取消（默认安全），1 = 仍�
 static int  g_compatDi = -1;
 static bool g_compatFromCache = false;
 static std::string g_appUpdateVer, g_appUpdateUrl;
+static std::string g_appUpdateAssetUrl;          // 自身更新包（PluginManager.nro）直链
+static unsigned long long g_appUpdateAssetSize = 0;
 static std::vector<std::string> g_zeroNcas;   // 0 字节 NCA 相对路径清单
 static bool g_quit = false;
 
@@ -642,7 +646,7 @@ enum {
     BG_DONE_FAIL     // 失败（主线程回收后 toast + 错误条）
 };
 
-enum { JOB_INSTALL = 0, JOB_FIX = 1 };
+enum { JOB_INSTALL = 0, JOB_FIX = 1, JOB_SELFUPD = 2 };
 
 struct BgJob {
     int jobKind = JOB_INSTALL;
@@ -660,6 +664,7 @@ struct BgJob {
     int errCode = 0;              // 0 原始错误, 1 联网失败, 2 无可用资产
     std::string name, ver, assetName, assetUrl, dlPath, source, err, installMsg;
     unsigned long long dlSize = 0;
+    unsigned long long assetSize = 0;
 
     BgJob() : phase(BG_IDLE), cancel(false), decide(0), now(0), total(0), routeIdx(-1)
     {
@@ -945,64 +950,289 @@ static void showBusy(const char* title, const std::string& sub, double frac)
     framebufferEnd(&g_fb);
 }
 
-// ------------------------------------------------------------------ 检查更新
-static void checkUpdates()
-{
-    if (!netInit()) { toast(L(S_NETFAIL)); return; }
-    g_appUpdateVer.clear();
-    g_appUpdateUrl.clear();
+// ------------------------------------------------------------------ 在线版本信息（实时检测 + 磁盘缓存）
+struct LiveVer {
+    std::string tag, date, url, assetName, assetUrl;
+    unsigned long long assetSize = 0;
+    long long when = 0;
+};
+static std::map<std::string, LiveVer> g_liveVer;   // repo -> 线上最新 release
+static LiveVer g_appLive;                          // 插件管家自身最新 release
+static bool    g_appLiveOk = false;
+static long long g_lastUpdAt = 0;                  // 上次成功刷新的时间戳（秒）
+static long long g_updAttemptAt = 0;               // 上次发起刷新的时间戳（秒，失败退避用）
+static bool pickAsset(const DbEntry& e, const ReleaseInfo& ri, AssetInfo* out);
 
-    std::vector<int> targets;
+static long long epochNow() { return (long long)time(nullptr); }
+
+static std::string verCachePath()
+{
+    return std::string(ROOT) + "/switch/PluginManager/cache/versions.txt";
+}
+
+static void applyLiveToDb()
+{
+    for (int i = 0; i < kDbCount; i++) {
+        if (!kDb[i].repo || !kDb[i].repo[0]) continue;
+        std::map<std::string, LiveVer>::iterator it = g_liveVer.find(kDb[i].repo);
+        if (it == g_liveVer.end()) continue;
+        const LiveVer& lv = it->second;
+        if (!lv.tag.empty())  kDb[i].latest = lv.tag.c_str();
+        if (!lv.date.empty()) kDb[i].date  = lv.date.c_str();
+        if (!lv.url.empty())  kDb[i].url   = lv.url.c_str();
+    }
+}
+
+static void recomputeVerdicts()
+{
     for (size_t i = 0; i < g_inst.size(); i++) {
         int di = g_inst[i].db;
-        if (di >= 0 && kDb[di].repo && kDb[di].repo[0]) targets.push_back((int)i);
+        if (di >= 0 && kDb[di].latest) g_inst[i].vLatest = kDb[di].latest;
+        computeVerdict(g_inst[i]);
     }
-    int total = (int)targets.size();
+}
 
-    int okCnt = 0, failCnt = 0;
+static void applyAppUpdate()
+{
+    g_appUpdateVer.clear();
+    g_appUpdateUrl.clear();
+    g_appUpdateAssetUrl.clear();
+    g_appUpdateAssetSize = 0;
+    if (!g_appLiveOk || g_appLive.tag.empty()) return;
+    if (cmpVer(g_appLive.tag, PM_VERSION) > 0) {
+        g_appUpdateVer = g_appLive.tag;
+        g_appUpdateUrl = g_appLive.url.empty() ? "https://github.com/niufox/SwitchPluginManager/releases" : g_appLive.url;
+        g_appUpdateAssetUrl = g_appLive.assetUrl;
+        g_appUpdateAssetSize = g_appLive.assetSize;
+    }
+}
+
+static void saveVerCache()
+{
+    mkdirP(std::string(ROOT) + "/switch/PluginManager/cache");
+    std::string path = verCachePath(), tmp = path + ".pmtmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    fprintf(f, "# PluginManager version cache v1\n");
+    if (g_appLiveOk)
+        fprintf(f, "app\t%s\t%s\t%s\t%lld\t%s\t%s\t%llu\n", g_appLive.tag.c_str(), g_appLive.date.c_str(),
+                g_appLive.url.c_str(), g_appLive.when, g_appLive.assetName.c_str(), g_appLive.assetUrl.c_str(),
+                g_appLive.assetSize);
+    for (std::map<std::string, LiveVer>::iterator it = g_liveVer.begin(); it != g_liveVer.end(); ++it) {
+        const LiveVer& lv = it->second;
+        fprintf(f, "%s\t%s\t%s\t%s\t%lld\t%s\t%s\t%llu\n", it->first.c_str(), lv.tag.c_str(), lv.date.c_str(),
+                lv.url.c_str(), lv.when, lv.assetName.c_str(), lv.assetUrl.c_str(), lv.assetSize);
+    }
+    fclose(f);
+    remove(path.c_str());
+    rename(tmp.c_str(), path.c_str());
+}
+
+static void loadVerCache()
+{
+    FILE* f = fopen(verCachePath().c_str(), "rb");
+    if (!f) return;
+    char buf[2048];
+    while (fgets(buf, sizeof(buf), f)) {
+        std::string line(buf);
+        while (!line.empty() && (line[line.size()-1] == '\n' || line[line.size()-1] == '\r')) line.erase(line.size()-1);
+        if (line.empty() || line[0] == '#') continue;
+        std::vector<std::string> fs;
+        size_t st = 0;
+        while (true) {
+            size_t p = line.find('\t', st);
+            if (p == std::string::npos) { fs.push_back(line.substr(st)); break; }
+            fs.push_back(line.substr(st, p - st));
+            st = p + 1;
+        }
+        if (fs.size() < 8) continue;
+        LiveVer lv;
+        lv.tag = fs[1]; lv.date = fs[2]; lv.url = fs[3];
+        lv.when = atoll(fs[4].c_str());
+        lv.assetName = fs[5]; lv.assetUrl = fs[6]; lv.assetSize = strtoull(fs[7].c_str(), nullptr, 10);
+        if (fs[0] == "app") { g_appLive = lv; g_appLiveOk = true; }
+        else if (!fs[0].empty()) g_liveVer[fs[0]] = lv;
+        if (lv.when > g_lastUpdAt) g_lastUpdAt = lv.when;
+    }
+    fclose(f);
+    applyLiveToDb();
+    applyAppUpdate();
+}
+
+static LiveVer liveFromRelease(const std::string& repo, const ReleaseInfo& ri, const char* fallbackUrl)
+{
+    LiveVer lv;
+    lv.tag = netCleanTag(ri.tag);
+    if (lv.tag.empty()) lv.tag = ri.tag;
+    lv.date = ri.date;
+    lv.url = ri.url.empty() ? std::string(fallbackUrl ? fallbackUrl : "") : ri.url;
+    lv.when = epochNow();
+    for (int i = 0; i < kDbCount; i++) {
+        if (kDb[i].repo && repo == kDb[i].repo) {
+            AssetInfo a;
+            if (pickAsset(kDb[i], ri, &a)) { lv.assetName = a.name; lv.assetUrl = a.url; lv.assetSize = a.size; }
+            break;
+        }
+    }
+    return lv;
+}
+
+static LiveVer liveFromAppRelease(const ReleaseInfo& ri)
+{
+    LiveVer lv;
+    lv.tag = netCleanTag(ri.tag);
+    if (lv.tag.empty()) lv.tag = ri.tag;
+    lv.date = ri.date;
+    lv.url = "https://github.com/niufox/SwitchPluginManager/releases";
+    lv.when = epochNow();
+    for (size_t i = 0; i < ri.assets.size(); i++) {
+        std::string n = toLower(ri.assets[i].name);
+        if (n.find("pluginmanager") != std::string::npos && endsWith(n, ".nro")) {
+            lv.assetName = ri.assets[i].name;
+            lv.assetUrl = ri.assets[i].url;
+            lv.assetSize = ri.assets[i].size;
+            break;
+        }
+    }
+    return lv;
+}
+
+// 后台自动刷新：启动时 / 切到推荐·已安装页且缓存超过 30 分钟 / 空闲时
+static Thread g_updThread;
+static bool   g_updThreadValid = false;
+static std::atomic<bool> g_updRunning(false);
+static std::atomic<bool> g_updStop(false);
+static std::atomic<bool> g_updDoneFlag(false);
+static std::atomic<int>  g_updDoneCnt(0), g_updTotalCnt(0);
+static std::map<std::string, LiveVer> g_updRes;
+static LiveVer g_updApp;
+static bool g_updAppOk = false;
+
+static void updThreadEntry(void*)
+{
+    std::vector<std::string> repos;
+    for (int i = 0; i < kDbCount; i++) {
+        if (!kDb[i].repo || !kDb[i].repo[0]) continue;
+        std::string r = kDb[i].repo;
+        if (std::find(repos.begin(), repos.end(), r) == repos.end()) repos.push_back(r);
+    }
+    g_updTotalCnt.store((int)repos.size() + 1);
+    g_updDoneCnt.store(0);
+    for (size_t i = 0; i < repos.size(); i++) {
+        if (g_updStop.load()) { g_updDoneFlag.store(true, std::memory_order_release); return; }
+        ReleaseInfo ri;
+        if (netFetchLatest(repos[i].c_str(), &ri))
+            g_updRes[repos[i]] = liveFromRelease(repos[i], ri, "");
+        g_updDoneCnt.fetch_add(1);
+    }
+    if (g_updStop.load()) { g_updDoneFlag.store(true, std::memory_order_release); return; }
+    ReleaseInfo ar;
+    if (netFetchLatest("niufox/SwitchPluginManager", &ar)) { g_updApp = liveFromAppRelease(ar); g_updAppOk = true; }
+    g_updDoneCnt.fetch_add(1);
+    g_updDoneFlag.store(true, std::memory_order_release);
+}
+
+static void mergeUpdResults()
+{
+    for (std::map<std::string, LiveVer>::iterator it = g_updRes.begin(); it != g_updRes.end(); ++it)
+        g_liveVer[it->first] = it->second;
+    g_updRes.clear();
+    if (g_updAppOk) { g_appLive = g_updApp; g_appLiveOk = true; }
+    applyLiveToDb();
+    applyAppUpdate();
+    recomputeVerdicts();
+    saveVerCache();
+    g_lastUpdAt = epochNow();
+    static std::string notifiedVer;
+    if (!g_appUpdateVer.empty() && notifiedVer != g_appUpdateVer) {
+        notifiedVer = g_appUpdateVer;
+        toast(std::string(L(S_SELFUPD_AVAIL)) + " v" + g_appUpdateVer + "  ·  " + L(S_SELFUPD_ACT));
+    }
+}
+
+// 主线程每帧调用：后台刷新完成后合并结果
+static void pollUpdates()
+{
+    if (!g_updRunning.load(std::memory_order_acquire)) return;
+    if (!g_updDoneFlag.load(std::memory_order_acquire)) return;
+    if (g_updThreadValid) { threadWaitForExit(&g_updThread); threadClose(&g_updThread); g_updThreadValid = false; }
+    g_updRunning.store(false, std::memory_order_release);
+    bool stopped = g_updStop.load();
+    g_updDoneFlag.store(false);
+    g_updStop.store(false);
+    g_updAppOk = false;
+    if (!stopped) mergeUpdResults();
+    else g_updRes.clear();
+}
+
+static bool startUpdThread()
+{
+    if (g_updRunning.load()) return true;
+    if (!netInit()) return false;
+    g_updRes.clear();
+    g_updAppOk = false;
+    g_updStop.store(false);
+    g_updDoneFlag.store(false);
+    g_updTotalCnt.store(0);
+    g_updDoneCnt.store(0);
+    Result rc = threadCreate(&g_updThread, updThreadEntry, nullptr, nullptr, 0x40000, 0x30, -2);
+    if (R_FAILED(rc)) return false;
+    rc = threadStart(&g_updThread);
+    if (R_FAILED(rc)) { threadClose(&g_updThread); return false; }
+    g_updThreadValid = true;
+    g_updAttemptAt = epochNow();
+    g_updRunning.store(true, std::memory_order_release);
+    return true;
+}
+
+// 启动下载/修复/自更新或手动检查前调用：停掉后台刷新线程，避免与任务线程并发使用网络模块
+static void stopUpdThreadAndJoin()
+{
+    if (!g_updRunning.load()) return;
+    g_updStop.store(true, std::memory_order_release);
+    if (g_updThreadValid) { threadWaitForExit(&g_updThread); threadClose(&g_updThread); g_updThreadValid = false; }
+    g_updRunning.store(false, std::memory_order_release);
+    g_updDoneFlag.store(false);
+    g_updStop.store(false);
+    g_updRes.clear();
+    g_updAppOk = false;
+}
+
+// ------------------------------------------------------------------ 检查更新（手动 X：同步刷新全部推荐插件 + 本体）
+static void checkUpdates()
+{
+    stopUpdThreadAndJoin();
+    if (!netInit()) { toast(L(S_NETFAIL)); return; }
+    std::vector<std::string> repos;
+    for (int i = 0; i < kDbCount; i++) {
+        if (!kDb[i].repo || !kDb[i].repo[0]) continue;
+        std::string r = kDb[i].repo;
+        if (std::find(repos.begin(), repos.end(), r) == repos.end()) repos.push_back(r);
+    }
+    int total = (int)repos.size() + 1, okCnt = 0, failCnt = 0;
     std::string lastErr;
     for (int n = 0; n < total; n++) {
-        int idx = targets[n];
+        std::string label = (n < (int)repos.size()) ? repos[n] : std::string("PluginManager");
         char sub[160];
-        snprintf(sub, sizeof(sub), "%s  (%d/%d)", g_inst[idx].name.c_str(), n + 1, total);
+        snprintf(sub, sizeof(sub), "%s  (%d/%d)", label.c_str(), n + 1, total);
         showBusy(L(S_CHECKING), sub, (double)n / (double)total);
-
         ReleaseInfo ri;
-        if (netFetchLatest(kDb[g_inst[idx].db].repo, &ri)) {
-            g_inst[idx].vLatest = ri.tag;
-            g_inst[idx].rDate = ri.date;
-            g_inst[idx].rUrl = ri.url;
-            computeVerdict(g_inst[idx]);
-            okCnt++;
+        if (n < (int)repos.size()) {
+            if (netFetchLatest(repos[n].c_str(), &ri)) {
+                g_liveVer[repos[n]] = liveFromRelease(repos[n], ri, "");
+                okCnt++;
+            } else { failCnt++; if (lastErr.empty()) lastErr = ri.err; }
         } else {
-            failCnt++;
-            if (lastErr.empty()) lastErr = ri.err;
+            if (netFetchLatest("niufox/SwitchPluginManager", &ri)) { g_appLive = liveFromAppRelease(ri); g_appLiveOk = true; okCnt++; }
+            else { failCnt++; if (lastErr.empty()) lastErr = ri.err; }
         }
     }
-
-    // 同时检查本应用自身在 GitHub Releases 上的最新版本（公开仓库后即可命中）
-    {
-        showBusy(L(S_CHECKING), "PluginManager", -1.0);
-        ReleaseInfo ri;
-        if (netFetchLatest("niufox/SwitchPluginManager", &ri)) {
-            std::string tag = netCleanTag(ri.tag);
-            if (tag.empty()) tag = ri.tag;
-            if (cmpVer(tag, PM_VERSION) > 0) {
-                g_appUpdateVer = tag;
-                g_appUpdateUrl = "https://github.com/niufox/SwitchPluginManager/releases";
-            }
-        }
-    }
-
-    if (total == 0) {
-        if (!g_appUpdateVer.empty())
-            toast(std::string(L(S_APP_UPDATE)) + " v" + g_appUpdateVer + ": " + g_appUpdateUrl);
-        else
-            toast(L(S_NOENTRY));
-        return;
-    }
+    applyLiveToDb();
+    applyAppUpdate();
+    recomputeVerdicts();
+    saveVerCache();
+    g_lastUpdAt = epochNow();
     showBusy(L(S_CHECKING), L(S_DONE), 1.0);
-
     char b[360];
     if (failCnt > 0) {
         snprintf(b, sizeof(b), "%s %d/%d  ·  %s %d: %s", L(S_DONE), okCnt, total,
@@ -1012,7 +1242,7 @@ static void checkUpdates()
     }
     std::string msg = b;
     if (!g_appUpdateVer.empty())
-        msg += std::string("  ·  ") + L(S_APP_UPDATE) + " v" + g_appUpdateVer + ": " + g_appUpdateUrl;
+        msg += std::string("  ·  ") + L(S_SELFUPD_AVAIL) + " v" + g_appUpdateVer + "  ·  " + L(S_SELFUPD_ACT);
     toast(msg);
 }
 
@@ -1431,10 +1661,62 @@ static void jobFail(int code, const std::string& msg)
     g_job.phase.store(BG_DONE_FAIL, std::memory_order_release);
 }
 
+// 自更新：下载最新 PluginManager.nro 到 .nro.new，备份旧版后替换自身文件（运行中的 NRO 已载入内存，可安全覆盖）
+static void runSelfUpdJob()
+{
+    NetCallbacks cb;
+    cb.progress = jobProgressCb;
+    cb.cancelled = jobCancelCb;
+    cb.route = jobRouteCb;
+    cb.user = nullptr;
+    if (g_job.assetUrl.empty()) { jobFail(2, "no asset"); return; }
+    std::string newPath = std::string(ROOT) + "/switch/PluginManager.nro.new";
+    remove(newPath.c_str());
+    remove((newPath + ".part").c_str());
+    g_job.phase.store(BG_DOWNLOAD, std::memory_order_release);
+    g_job.now.store(0);
+    g_job.total.store((size_t)g_job.assetSize);
+    std::string srcLine, derr;
+    if (!netDownload(g_job.assetUrl, newPath, g_job.assetSize, &cb, &srcLine, &derr)) {
+        if (g_job.cancel.load() || derr == "cancelled") {
+            remove(newPath.c_str());
+            remove((newPath + ".part").c_str());
+            g_job.phase.store(BG_IDLE, std::memory_order_release);
+            return;
+        }
+        jobFail(0, derr.empty() ? std::string("download failed") : derr);
+        return;
+    }
+    g_job.source = srcLine;
+    long long sz = fileSize(newPath);
+    if (sz < 65536) { remove(newPath.c_str()); jobFail(0, "downloaded file too small"); return; }
+    g_job.phase.store(BG_INSTALL, std::memory_order_release);
+    std::string self = std::string(ROOT) + "/switch/PluginManager.nro";
+    std::string bakDir = std::string(ROOT) + "/switch/PluginManager/backup";
+    mkdirP(bakDir);
+    char ts[32];
+    time_t tt = time(nullptr);
+    struct tm tmv;
+    localtime_r(&tt, &tmv);
+    strftime(ts, sizeof(ts), "%Y%m%d-%H%M%S", &tmv);
+    std::string bak = bakDir + "/PluginManager.nro.before-v" PM_VERSION "-" + ts;
+    if (fileExists(self)) copyFileAtomic(self, bak);
+    remove(self.c_str());
+    bool ok = (rename(newPath.c_str(), self.c_str()) == 0);
+    if (!ok) {
+        ok = copyFileAtomic(newPath, self);
+        if (ok) remove(newPath.c_str());
+    }
+    if (!ok) { jobFail(0, "replace PluginManager.nro failed"); return; }
+    g_job.installMsg = g_job.ver;
+    g_job.phase.store(BG_DONE_OK, std::memory_order_release);
+}
+
 static void jobEntry(void* arg)
 {
     (void)arg;
     if (g_job.jobKind == JOB_FIX) { runFixJob(); return; }
+    if (g_job.jobKind == JOB_SELFUPD) { runSelfUpdJob(); return; }
     int di = g_job.dbIndex;
     if (di < 0 || di >= kDbCount) { jobFail(0, "bad index"); return; }
     const DbEntry& e = kDb[di];
@@ -1549,7 +1831,8 @@ static void pollJobCore()
     if (!g_jobThreadRunning) return;
     int ph = g_job.phase.load(std::memory_order_acquire);
     bool isFix = (g_job.jobKind == JOB_FIX);
-    if (ph == BG_WAIT && !isFix && !g_jobDialog) {
+    bool isSelf = (g_job.jobKind == JOB_SELFUPD);
+    if (ph == BG_WAIT && !isFix && !isSelf && !g_jobDialog) {
         g_jobDialog = true;
         g_waitDialog = false;
         g_detailKind = 0;
@@ -1558,6 +1841,15 @@ static void pollJobCore()
     if (ph == BG_DONE_OK) {
         jobReapThread();
         g_jobDialog = false;
+        if (isSelf) {
+            std::string msg = std::string(L(S_SELFUPD_DONE));
+            if (!g_job.installMsg.empty()) msg = std::string(L(S_SELFUPD_DONE)) + "  v" + g_job.installMsg;
+            toast(msg);
+            g_job.jobKind = JOB_INSTALL;
+            g_job.fixAct = FIX_NONE;
+            g_job.phase.store(BG_IDLE, std::memory_order_release);
+            return;
+        }
         scanCard();
         std::string msg = isFix ? std::string(L(S_FIX_DONE)) : std::string(L(S_INSTALL_OK));
         if (!g_job.installMsg.empty()) msg += " (" + g_job.installMsg + ")";
@@ -1573,7 +1865,8 @@ static void pollJobCore()
         g_jobErrName = g_job.name;
         g_jobErrText = et;
         g_jobErrT = 420;   // 约 7 秒
-        toast(std::string(isFix ? L(S_FIX_FAIL) : L(S_INSTALL_FAIL)) + "  " + g_job.name + ": " + et);
+        const char* failPrefix = isSelf ? L(S_SELFUPD_FAIL) : (isFix ? L(S_FIX_FAIL) : L(S_INSTALL_FAIL));
+        toast(std::string(failPrefix) + "  " + g_job.name + ": " + et);
         g_job.jobKind = JOB_INSTALL;
         g_job.fixAct = FIX_NONE;
         g_job.phase.store(BG_IDLE, std::memory_order_release);
@@ -1609,6 +1902,7 @@ static void startInstallNow(int di, bool fromCache)
         pollJobCore();   // 回收刚结束的线程
         if (g_jobThreadRunning) return;
     }
+    stopUpdThreadAndJoin();
 
     CacheInfo ci;
     if (fromCache) {
@@ -1727,6 +2021,7 @@ static void startFix(int act)
         pollJobCore();
         if (g_jobThreadRunning) return;
     }
+    stopUpdThreadAndJoin();
     const char* nm = "fix";
     if (act == FIX_HBL) nm = "hbl.nsp / hbmenu.nro";
     else if (act == FIX_FUSEE) nm = "fusee.bin";
@@ -1791,6 +2086,64 @@ static void cancelJobAndJoin()
     g_jobDialog = false;
     jobReapThread();
     g_job.phase.store(BG_IDLE, std::memory_order_release);
+}
+
+// 自我更新：下载最新 PluginManager.nro 并替换自身文件
+static void startSelfUpdate()
+{
+    if (g_appUpdateVer.empty()) { toast(L(S_APP_UP_TO_DATE)); return; }
+    if (g_jobThreadRunning) {
+        toast(std::string(L(S_BG_BUSY)) + (g_job.name.empty() ? std::string("-") : g_job.name));
+        return;
+    }
+    if (g_appUpdateAssetUrl.empty()) { toast(std::string(L(S_SELFUPD_FAIL)) + "  (no asset)"); return; }
+    stopUpdThreadAndJoin();
+    g_job.jobKind = JOB_SELFUPD;
+    g_job.fixAct = FIX_NONE;
+    g_job.dbIndex = -1;
+    g_job.fromCache = false;
+    g_job.name = "PluginManager";
+    g_job.ver = g_appUpdateVer;
+    g_job.assetName = "PluginManager.nro";
+    g_job.assetUrl = g_appUpdateAssetUrl;
+    g_job.assetSize = g_appUpdateAssetSize;
+    g_job.dlPath = std::string(ROOT) + "/switch/PluginManager.nro.new";
+    g_job.source.clear();
+    g_job.err.clear();
+    g_job.errCode = 0;
+    g_job.installMsg.clear();
+    g_job.dlSize = 0;
+    g_job.now.store(0);
+    g_job.total.store((size_t)g_appUpdateAssetSize);
+    g_job.cancel.store(false);
+    g_job.decide.store(0);
+    g_job.routeIdx.store(-1, std::memory_order_release);
+    g_jobDialog = false;
+    g_jobErrT = 0;
+    g_waitDialog = false;
+    g_detailKind = 0;
+    g_confirmReboot = false;
+    g_umsDialog = false;
+    g_compatConfirm = false;
+    g_job.phase.store(BG_DOWNLOAD, std::memory_order_release);
+
+    Result rc = threadCreate(&g_jobThread, jobEntry, nullptr, nullptr, 0x40000, 0x30, -2);
+    if (R_FAILED(rc)) {
+        g_job.phase.store(BG_IDLE);
+        g_job.jobKind = JOB_INSTALL;
+        toast(std::string(L(S_SELFUPD_FAIL)) + ": thread create failed");
+        return;
+    }
+    rc = threadStart(&g_jobThread);
+    if (R_FAILED(rc)) {
+        threadClose(&g_jobThread);
+        g_job.phase.store(BG_IDLE);
+        g_job.jobKind = JOB_INSTALL;
+        toast(std::string(L(S_SELFUPD_FAIL)) + ": thread start failed");
+        return;
+    }
+    g_jobThreadRunning = true;
+    toast(std::string(L(S_SELFUPD_AVAIL)) + " v" + g_appUpdateVer + "  ·  " + L(S_BG_STARTED));
 }
 
 // ------------------------------------------------------------------ 诊断
@@ -2143,6 +2496,11 @@ static void drawHeader()
 
     drawT(96, 14, L(S_APP), C_HEAD, true);
     drawT(98, 54, L(S_SUB), C_DIM);
+    if (g_updRunning.load()) {
+        char ub[128];
+        snprintf(ub, sizeof(ub), "%s  %d/%d", L(S_UPD_AUTO), g_updDoneCnt.load(), g_updTotalCnt.load());
+        drawT(360, 18, ub, C_ACCENT);
+    }
 
     char b[96];
     snprintf(b, sizeof(b), "%s %s", L(S_FW), g_fw.c_str());
@@ -3141,7 +3499,7 @@ static void drawAbout()
     drawFit(innerX, cy, innerW, L(S_ABOUT_MCP), C_TEXT);
     cy += 27;
     if (!g_appUpdateVer.empty()) {
-        std::string up = std::string(L(S_APP_UPDATE)) + " v" + g_appUpdateVer + ": " + g_appUpdateUrl;
+        std::string up = std::string(L(S_SELFUPD_AVAIL)) + " v" + g_appUpdateVer + "  ·  " + L(S_SELFUPD_ACT);
         drawFit(innerX, cy, innerW, up, C_WARN, true);
         cy += 28;
     }
@@ -4092,6 +4450,8 @@ static void activate()
         openDiagDetail(g_sel[TAB_DIAG]);
     } else if (g_tab == TAB_MCP) {
         handleHot(Hot{0, 0, 0, 0, HOT_MCP_TOGGLE, 0});
+    } else if (g_tab == TAB_ABOUT) {
+        startSelfUpdate();
     }
 }
 
@@ -4304,7 +4664,9 @@ int main(int argc, char** argv)
     mcpSetRoot(ROOT);
     mcpSetSystem("23.6.0", "Nintendo Switch (generic)");
 
+    loadVerCache();   // 上次在线检测到的最新版本（离线兜底），随后后台实时刷新
     scanCard();
+    startUpdThread();
 
     int holdDir = 0;
     int holdCnt = 0;
@@ -4315,6 +4677,15 @@ int main(int argc, char** argv)
         u64 held = padGetButtons(&pad);
 
         pollJob();
+        pollUpdates();
+        // 空闲时自动刷新在线版本：启动已触发一次，之后缓存超过 30 分钟自动再刷；失败 5 分钟退避
+        if (!g_updRunning.load() && !jobIsActive() &&
+            (g_tab == TAB_INST || g_tab == TAB_REC) &&
+            g_detailKind == 0 && !g_waitDialog &&
+            (g_lastUpdAt == 0 || epochNow() - g_lastUpdAt > 1800) &&
+            (g_updAttemptAt == 0 || epochNow() - g_updAttemptAt > 300)) {
+            startUpdThread();
+        }
 
         if (mcpTakeRebootRequest()) {
             doRebootConfirmed();
@@ -4434,7 +4805,7 @@ int main(int argc, char** argv)
                 if (g_tab == TAB_BOOT) preparePayloadOnly();
                 else if (g_tab == TAB_DIAG) { g_diagDone = false; runDiag(); toast(L(S_DONE)); }
                 else if (g_tab == TAB_MCP) handleHot(Hot{0, 0, 0, 0, HOT_MCP_RO, 0});
-                else if (g_tab == TAB_INST || g_tab == TAB_REC) checkUpdates();
+                else if (g_tab == TAB_INST || g_tab == TAB_REC || g_tab == TAB_ABOUT) checkUpdates();
             }
         }
 
@@ -4465,6 +4836,7 @@ int main(int argc, char** argv)
     }
 
     mcpStop();            // 退出应用时停止 MCP 服务并回收线程
+    stopUpdThreadAndJoin();
     cancelJobAndJoin();   // 退出前安全取消后台下载并回收线程，避免退出卡死
     netExit();
     framebufferClose(&g_fb);
