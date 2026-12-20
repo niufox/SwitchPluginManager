@@ -108,6 +108,7 @@
 
 | 工具 | 级别 | 说明 |
 | --- | --- | --- |
+| `mcp_capabilities` | L0 只读 | 能力清单：能做 / 不能做 / 上限 / 当前访问模式与重启开关（结构化 JSON） |
 | `switch_info` | L0 只读 | 机型、固件、Atmosphère 线索（package3 / hekate 配置 / emuMMC 检测）、SD 总量与剩余 |
 | `sd_list_dir(path, include_hidden?, max_entries?)` | L0 只读 | 列目录：名称、类型、大小、mtime（`*.keys` 与 emuMMC 不列出；点文件默认隐藏） |
 | `sd_stat(path)` | L0 只读 | exists / type / size / mtime |
@@ -123,6 +124,9 @@
 | `sd_unzip(zip_path, dest_dir)` | L2 写 | 解压 zip 到目录，路径穿越条目被拒绝，覆盖的旧文件备份到 `backup/mcp/unzip` |
 | `reboot_to_hekate`（可选） | L3 | 仅 `mcp_allow_reboot=1` 且非只读时暴露：复用「引导准备 + 重启到 hekate(U 盘)」流程；默认不暴露 |
 
+- **能力清单（能 / 不能）**：`initialize` 返回的 `instructions` 直接写明，客户端也可随时调用只读工具 `mcp_capabilities` 获取结构化 JSON（含当前只读/读写模式、`reboot_to_hekate` 是否启用、各项上限）：
+  - **能做**：读 Switch 信息与 12 项诊断；列目录 / 查元数据 / 按名搜索 / 读文件（文本或 base64，单次 ≤256 KB，二进制 ≤64 KB）；写 UTF-8 文本（≤512 KB，原子替换 + 自动备份）；建目录、移动/重命名、解压 zip、安全删除进回收站与恢复；可选重启到 hekate。
+  - **不能做**：访问 SD 卡以外（NAND / 网络下载 / 电脑文件）；读 `*.keys` 与 `/emuMMC/**`；写入、移动、解压、删除 `/Nintendo/**`、`/emuMMC/**`、`*.keys`；物理删除；只读模式下任何写入；上传二进制；安装插件、下载 Release、改设置、启动游戏；并行调用（单线程串行）；主机休眠、插件管家关闭或 MCP 未启动时不可用。
 - **安全边界**：永远拒绝读取 `*.keys`（prod.keys / title.keys / dev.keys）；永远拒绝任何对 `/emuMMC/**` 的访问；禁止写入/删除/移入 `/Nintendo/**`；只读模式下所有写入类工具返回「服务处于只读模式」；`sd_delete` 只进回收站可恢复。
 - **真机使用步骤**：① Switch 与电脑连同一个 Wi‑Fi；② 在 hbmenu 打开 Plugin Manager（确保联网一次以读取局域网 IP）；③ 进入 **MCP** 页按 `A`，页面显示 `运行中` 与 `http://192.168.x.x:8765/mcp`；④ 在支持 MCP 的客户端里添加服务器（类型 **Streamable HTTP**）：
   - Claude Code：`claude mcp add --transport http switch-mcp http://192.168.x.x:8765/mcp`（设了令牌则追加 `--header "Authorization: Bearer <token>"`）

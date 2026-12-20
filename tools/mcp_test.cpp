@@ -75,8 +75,24 @@ int main()
     printf("== JSON-RPC handshake ==\n");
     std::string r = mcpHandleRpcBody("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}", "test");
     check(has(r, "\"protocolVersion\":\"2025-03-26\"") && has(r, "\"capabilities\":{\"tools\"") && has(r, "\"serverInfo\"") && has(r, "\"name\":\"switch-plugin-manager\""), "initialize result fields");
+    check(has(r, "Call mcp_capabilities") && has(r, "CAN:") && has(r, "CANNOT:"), "initialize instructions include CAN/CANNOT capability list");
     r = mcpHandleRpcBody("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", "test");
     check(r.empty(), "notifications/initialized -> no response");
+    {
+        std::string cap = callTool("mcp_capabilities", "{}");
+        check(has(cap, "\"isError\":false") && has(cap, "\"can\":[") && has(cap, "\"cannot\":[") && has(cap, "\"limits\":{") && has(cap, "\"access_mode\":\"read-only\""), "mcp_capabilities returns structured can/cannot list (read-only mode here)");
+        int cb = 0, sb = 0; bool str = false;
+        for (size_t i = 0; i < cap.size(); i++) {
+            char c = cap[i];
+            if (str) { if (c == '\\' && i + 1 < cap.size()) i++; else if (c == '"') str = false; continue; }
+            if (c == '"') str = true;
+            else if (c == '{') cb++;
+            else if (c == '}') cb--;
+            else if (c == '[') sb++;
+            else if (c == ']') sb--;
+        }
+        check(cb == 0 && sb == 0 && !str, "mcp_capabilities JSON balanced");
+    }
     r = mcpHandleRpcBody("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}", "test");
     check(has(r, "\"result\":{}"), "ping -> {}");
     r = mcpHandleRpcBody("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope\"}", "test");
@@ -120,6 +136,11 @@ int main()
     check(has(r, "unknown tool"), "unknown tool -> isError text");
     r = mcpHandleRpcBody("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}", "test");
     check(!has(r, "reboot_to_hekate"), "reboot tool hidden by default");
+    check(has(r, "mcp_capabilities"), "tools/list contains mcp_capabilities");
+    {
+        std::string cap = callTool("mcp_capabilities", "{}");
+        check(has(cap, "\"access_mode\":\"read-write\"") && has(cap, "\"reboot_tool_enabled\":false"), "mcp_capabilities reflects current access mode and reboot flag");
+    }
 
     r = callTool("sd_mkdir", "{\"path\":\"switch/PluginManager/data\"}");
     check(has(r, "\"ok\":true") && has(r, "\"created\":true"), "sd_mkdir creates directory");

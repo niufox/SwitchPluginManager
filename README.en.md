@@ -108,6 +108,7 @@ The sidebar now has a 5th tab **MCP** (About moved to 6th). Press `A` to start a
 
 | Tool | Level | Description |
 | --- | --- | --- |
+| `mcp_capabilities` | L0 read | Capability list: can / cannot / limits / current access mode and reboot flag (structured JSON) |
 | `switch_info` | L0 read | Model, firmware, Atmosphere clues (package3 / hekate config / emuMMC), SD total & free |
 | `sd_list_dir(path, include_hidden?, max_entries?)` | L0 read | Directory listing: name, type, size, mtime (`*.keys` and emuMMC hidden) |
 | `sd_stat(path)` | L0 read | exists / type / size / mtime |
@@ -123,6 +124,9 @@ The sidebar now has a 5th tab **MCP** (About moved to 6th). Press `A` to start a
 | `sd_unzip(zip_path, dest_dir)` | L2 write | Extracts a zip; traversal entries are rejected, overwritten files are backed up under `backup/mcp/unzip` |
 | `reboot_to_hekate` (optional) | L3 | Only exposed when `mcp_allow_reboot=1` and not read-only: reuses the Boot prepare + reboot-to-hekate(USB) flow |
 
+- **Capability list (CAN / CANNOT)**: the `initialize` result's `instructions` states it inline, and clients can call the read-only `mcp_capabilities` tool at any time for a structured JSON list (current read-only/read-write mode, whether `reboot_to_hekate` is enabled, and all limits):
+  - **Can**: read Switch info and the 12 diagnostics items; list directories, stat, search by name, read files (UTF-8 text or base64, max 256 KB per call, binary max 64 KB); write UTF-8 text (max 512 KB, atomic replace + auto backup); mkdir, move/rename, unzip, safe-delete to trash and restore; optional reboot to hekate.
+  - **Cannot**: reach anything outside the SD card (NAND, internet downloads, PC files); read `*.keys` or `/emuMMC/**`; write/move/unzip/delete `/Nintendo/**`, `/emuMMC/**`, `*.keys`; physically delete; write in read-only mode; upload binary files; install plugins, download releases, change settings or launch titles; run tools in parallel (single-threaded); work while the console is asleep, Plugin Manager is closed or MCP is stopped.
 - **Safety**: reading `*.keys` (prod.keys / title.keys / dev.keys) is always refused; any access to `/emuMMC/**` is refused; writing/deleting/moving into `/Nintendo/**` is forbidden; in read-only mode every write tool answers "read-only mode"; `sd_delete` only moves to trash and can be restored.
 - **On-console usage**: ① connect Switch and PC to the same Wi-Fi; ② open Plugin Manager from hbmenu (network once so the LAN IP is known); ③ open the **MCP** tab and press `A` — it shows `running` and `http://192.168.x.x:8765/mcp`; ④ add a **Streamable HTTP** MCP server in your client:
   - Claude Code: `claude mcp add --transport http switch-mcp http://192.168.x.x:8765/mcp` (append `--header "Authorization: Bearer <token>"` when a token is set)

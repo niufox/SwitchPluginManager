@@ -1074,8 +1074,54 @@ static ToolResult toolReboot(const MJ* args)
     return okText("{\"ok\":true,\"queued\":true,\"note\":\"已请求主线程准备 reboot_payload.bin 并重启到 hekate；连接会随应用退出而断开\"}");
 }
 
+// 能力清单：MCP 能做什么 / 不能做什么（结构化，供智能体在 initialize 之后按需查询）
+static std::string capabilitiesJson()
+{
+    bool ro = getRO();
+    bool rb = getAllowReboot();
+    std::string o = "{";
+    o += "\"server\":\"Switch Plugin Manager MCP\",\"version\":\"" MCP_VERSION "\",";
+    o += "\"transport\":\"Streamable HTTP, POST /mcp, JSON-RPC 2.0\",";
+    o += "\"root\":\"sdmc: (Switch SD card)\","; 
+    o += "\"paths\":\"relative to SD root without the sdmc: prefix, e.g. 'switch' or 'atmosphere/contents'\",";
+    o += std::string("\"access_mode\":") + (ro ? "\"read-only\"" : "\"read-write\"") + ",";
+    o += std::string("\"reboot_tool_enabled\":") + (rb ? "true" : "false") + ",";
+    o += "\"can\":["
+        "\"read Switch model, firmware, Atmosphere clues and SD total/free space (switch_info)\","
+        "\"list directories, stat files, glob-search by name and read files on the SD card; text as UTF-8, binary as base64 (sd_list_dir, sd_stat, sd_search, sd_read_file)\","
+        "\"read the 12-item diagnostics snapshot and export the fix.txt repair prompt, optionally saved as sdmc:/fix.txt (diag_summary, export_fix_txt)\","
+        "\"write UTF-8 text files atomically (.pmtmp + rename) with automatic backup of the previous version (sd_write_file)\","
+        "\"create directories, move/rename, unzip archives, safe-delete into switch/PluginManager/trash/ and restore (sd_mkdir, sd_move, sd_rename, sd_unzip, sd_delete, sd_restore)\","
+        "\"reboot to hekate UMS mode, only when config mcp_allow_reboot=1 and not read-only (reboot_to_hekate)\","
+        "\"return this capability list at any time (mcp_capabilities)\"],";
+    o += "\"cannot\":["
+        "\"access anything outside the SD card: no NAND/sysMMC, no PC files, no internet downloads\","
+        "\"read *.keys (prod/title/dev keys) or anything under /emuMMC/**\","
+        "\"write, create, move, rename, unzip into or delete /Nintendo/**, /emuMMC/** or *.keys\","
+        "\"physically delete files: sd_delete only moves items into switch/PluginManager/trash/\","
+        "\"perform any write while the MCP page is in read-only mode\","
+        "\"upload binary content: sd_write_file accepts UTF-8 text only; binary files can only be read as base64\","
+        "\"install plugins, download releases, change settings, launch titles or reboot from the UI: do that on the Switch screen\","
+        "\"reboot unless reboot_to_hekate is exposed and the server is not read-only\","
+        "\"run tools in parallel: requests are handled one at a time on a single background thread\","
+        "\"work when the console is asleep, Plugin Manager is closed, MCP is stopped, or the client cannot reach the Switch LAN IP\"],";
+    o += "\"limits\":{\"read_default_bytes\":65536,\"read_max_bytes\":262144,\"read_binary_max_bytes\":65536,"
+         "\"write_max_bytes\":524288,\"request_body_max_bytes\":524288,\"list_default_entries\":200,"
+         "\"search_default_depth\":4,\"search_max_depth\":8,\"search_default_results\":100,\"search_max_results\":500},";
+    o += "\"safety\":\"Overwrites are backed up under switch/PluginManager/backup/mcp/<timestamp>/ (critical system files twice). Path traversal (..) and non-SD device prefixes are rejected. Optional token auth via config mcp_token (Authorization: Bearer or ?key=); foreign Origin headers get 403.\"";
+    o += "}";
+    return o;
+}
+
+static ToolResult toolCapabilities(const MJ* args)
+{
+    (void)args;
+    return okText(capabilitiesJson());
+}
+
 static ToolResult dispatchTool(const std::string& name, const MJ* args)
 {
+    if (name == "mcp_capabilities") return toolCapabilities(args);
     if (name == "switch_info") return toolSwitchInfo();
     if (name == "sd_list_dir") return toolListDir(args);
     if (name == "sd_stat") return toolStat(args);
@@ -1103,6 +1149,9 @@ static std::string toolsListJson(bool allowReboot)
         return std::string("{\"name\":\"") + name + "\",\"description\":\"" + jEsc(desc) + "\",\"inputSchema\":" + schema + ",\"annotations\":{\"title\":\"" + name + "\"" + b + "}";
     };
     std::string t = "[";
+    t += tool("mcp_capabilities", "Read-only: structured capability list of this MCP server - what it CAN do (read/write/search on the Switch SD card, diagnostics, backups, optional reboot) and what it CANNOT do (no NAND/network, protected paths, binary upload, parallel calls), plus limits and current access mode. Call this first when unsure how to use the server.",
+              "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", true, false);
+    t += ",";
     t += tool("switch_info", "Read-only: Switch model, firmware, Atmosphere clues (package3/hekate/emuMMC) and SD total/free space.",
               "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", true, false);
     t += ",";
@@ -1202,7 +1251,7 @@ static std::string handleOneRpc(const MJ& req, bool& isNotification, const std::
         std::string r = "{\"protocolVersion\":" + jq(pv) +
             ",\"capabilities\":{\"tools\":{\"listChanged\":false}}"
             ",\"serverInfo\":{\"name\":\"switch-plugin-manager\",\"title\":\"Switch Plugin Manager MCP (SD tools)\",\"version\":\"" MCP_VERSION "\"}"
-            ",\"instructions\":\"Lightweight MCP server inside Switch Plugin Manager v" MCP_VERSION " that exposes the Switch SD card (sdmc:) as tools. Paths are relative to the SD root without the sdmc: prefix, e.g. 'switch' or 'atmosphere/contents'. Start with switch_info and diag_summary to orient yourself; then inspect with sd_list_dir, sd_search, sd_stat and sd_read_file, modify with sd_write_file, sd_mkdir, sd_move, sd_rename and sd_unzip, and remove with sd_delete (safe delete: moved to switch/PluginManager/trash, reversible with sd_restore). Overwrites are backed up under switch/PluginManager/backup/mcp/. Writes are refused in read-only mode and for /Nintendo/**, /emuMMC/** and *.keys.\"}";
+            ",\"instructions\":\"Lightweight MCP server inside Switch Plugin Manager v" MCP_VERSION " that exposes the Switch SD card (sdmc:) as tools; paths are relative to the SD root without the sdmc: prefix, e.g. 'switch' or 'atmosphere/contents'. Call mcp_capabilities for the full structured list. CAN: switch_info, diag_summary, export_fix_txt; sd_list_dir, sd_stat, sd_search, sd_read_file (text UTF-8 or base64, max 256 KB, binary max 64 KB); sd_write_file (UTF-8 text max 512 KB, auto-backup, atomic), sd_mkdir, sd_move/sd_rename, sd_unzip, sd_delete (moves to trash), sd_restore; reboot_to_hekate only when mcp_allow_reboot=1 and not read-only. CANNOT: access outside the SD card (no NAND, no internet, no PC files); read *.keys or /emuMMC/**; write, move or delete /Nintendo/**, /emuMMC/** or *.keys; physically delete (sd_delete only moves to switch/PluginManager/trash/); write in read-only mode; upload binary content; install plugins, download releases, change settings or launch titles; run tools in parallel; work when the console is asleep or MCP is stopped. Start with switch_info and diag_summary; overwrites are backed up under switch/PluginManager/backup/mcp/.\"}";
         return rpcResult(idRaw, r);
     }
     if (method == "ping") return rpcResult(idRaw, "{}");
@@ -1217,7 +1266,7 @@ static std::string handleOneRpc(const MJ& req, bool& isNotification, const std::
         const MJ* args = params->get("arguments");
         auto t0 = std::chrono::steady_clock::now();
         ToolResult tr;
-        if (name == "switch_info" || name == "sd_list_dir" || name == "sd_stat" || name == "sd_read_file" || name == "sd_search" ||
+        if (name == "mcp_capabilities" || name == "switch_info" || name == "sd_list_dir" || name == "sd_stat" || name == "sd_read_file" || name == "sd_search" ||
             name == "diag_summary" || name == "export_fix_txt" || name == "sd_write_file" || name == "sd_mkdir" ||
             name == "sd_move" || name == "sd_rename" || name == "sd_delete" || name == "sd_restore" || name == "sd_unzip" ||
             (name == "reboot_to_hekate" && getAllowReboot())) {
