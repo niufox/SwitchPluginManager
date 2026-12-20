@@ -1,4 +1,5 @@
 #include "mcp.h"
+#include "net.h"
 #include "unzip.h"
 
 #include <algorithm>
@@ -55,7 +56,8 @@ static std::string g_sessionId = "spm-3.2.0-session";
 #ifdef __SWITCH__
 static Thread g_srvThread;
 static bool g_srvThreadCreated = false;
-static u8 g_srvStack[0x20000] __attribute__((aligned(16)));
+// 注意：libnx 的 threadCreate 要求自备栈地址 0x1000 对齐（否则返回 LibnxError_BadInput），
+// 这里不再自备静态栈，改为传 NULL 由 libnx 分配（与后台下载线程的做法一致）。
 #else
 static std::thread g_srvThread;
 static bool g_srvThreadCreated = false;
@@ -1610,20 +1612,28 @@ void mcpStart()
         threadClose(&g_srvThread);
         g_srvThreadCreated = false;
     }
-    socketInitializeDefault();
-    Result rc = threadCreate(&g_srvThread, [](void*) { serverLoop(); }, nullptr, g_srvStack, sizeof(g_srvStack), 0x30, -2);
+    // 网络栈由 net.cpp 统一初始化并保持到应用退出（netExit），这里只确保它已就绪；
+    // 不在这里 socketExit()，否则会把共享的 socket 栈拆掉，导致之后下载/检查更新失败。
+    if (!netInit()) {
+        g_running.store(false);
+        { std::lock_guard<std::mutex> lk(g_mx); g_lastError = "network init failed"; }
+        return;
+    }
+    Result rc = threadCreate(&g_srvThread, [](void*) { serverLoop(); }, nullptr, nullptr, 0x40000, 0x30, -2);
     if (R_FAILED(rc)) {
         g_running.store(false);
-        { std::lock_guard<std::mutex> lk(g_mx); g_lastError = "threadCreate failed"; }
-        socketExit();
+        char msg[64];
+        snprintf(msg, sizeof(msg), "threadCreate failed (rc=0x%08x)", (unsigned)rc);
+        { std::lock_guard<std::mutex> lk(g_mx); g_lastError = msg; }
         return;
     }
     rc = threadStart(&g_srvThread);
     if (R_FAILED(rc)) {
         threadClose(&g_srvThread);
         g_running.store(false);
-        { std::lock_guard<std::mutex> lk(g_mx); g_lastError = "threadStart failed"; }
-        socketExit();
+        char msg[64];
+        snprintf(msg, sizeof(msg), "threadStart failed (rc=0x%08x)", (unsigned)rc);
+        { std::lock_guard<std::mutex> lk(g_mx); g_lastError = msg; }
         return;
     }
     g_srvThreadCreated = true;
@@ -1642,7 +1652,6 @@ void mcpStop()
 #ifdef __SWITCH__
         threadWaitForExit(&g_srvThread);
         threadClose(&g_srvThread);
-        socketExit();
 #else
         if (g_srvThread.joinable()) g_srvThread.join();
 #endif
