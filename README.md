@@ -1,113 +1,119 @@
-# Plugin Manager（Switch 插件管理器）
+# Plugin Manager 3.1.0（Switch 插件管理器）
 
-一个纯 libnx 编写的 Switch 自制应用：把卡上的 sysmodule / overlay / 工具集中管理起来，按内置数据库判断版本新旧、给出推荐，并解析 Atmosphère 的崩溃报告告诉你该查谁。
+纯 libnx 编写的 Switch 自制应用：把卡上的 sysmodule / overlay / 工具集中管理，按内置数据库比对版本、给出推荐，联网检查 GitHub Release 并一键下载安装；同时提供「重启到 hekate」与 Atmosphère 诊断 / 崩溃分析。
 
-- 语言：中文 / English / Русский，运行中按 `Y` 实时切换
-- 依赖：只有 libnx（无 libcurl、无 romfs、无外部字体文件）
-- 界面：自绘 1280×720 帧缓冲，内置位图字库（CJK + 西里尔 + 拉丁）
+- **界面规范**：03 NEXUS 蓝地球三色调（底色 `#0A0D1E`、面板蓝阶、唯一强调色 `#4176E9`，语义色 正常/提醒/危险），60/30/10 面积比
+- **语言**：中文 / English / Русский，运行中按 `Y` 实时切换
+- **网络**：libcurl + mbedTLS；`api.github.com` 直连，失败自动走 `gh-proxy.com` / `ghfast.top` 镜像；下载到 `.part` 后原子落盘
+- **依赖**：libnx、libcurl、mbedTLS、zlib；无 romfs、无外部字体文件（字库编译进 `font_data.cpp`）
 
 ---
 
-## 四个页面
+## 五个页面
 
 | 页面 | 内容 |
 |---|---|
-| **已装插件** | 扫描 `sdmc:/atmosphere/contents/*`，读 `toolbox.json` 拿名称与 Title ID，显示启用状态（有无 `flags/boot2.flag`）、`exefs.nsp` 大小与文件日期；命中数据库时显示“最新版本 / 按文件日期推断是否可能过期” |
-| **推荐** | 内置数据库清单，按类别（sysmodule / overlay / tool）列出最新版本、发布日期、官方地址、已装未装标记。蓝字为“推荐必装” |
-| **崩溃分析** | 扫描 `atmosphere/fatal_errors`、`fatal_reports`、`crash_reports`，按时间倒序；选中后自动抽取报告里的可读字符串、识别 Title ID、匹配已知 panic 类型（`std::abort 0xFFE`、`Data Abort`）给出排查建议，并把结果导出成 txt |
-| **关于** | 版本、用途、数据来源、语言说明 |
+| **已装** | 扫描 `sdmc:/atmosphere/contents/*`，读 `toolbox.json` 拿名称与 Title ID，显示启用状态（`flags/boot2.flag`）；命中数据库时显示本地/最新版本与「已是最新 / 可能过期 / 版本未知」结论 |
+| **推荐** | 内置数据库清单，按必装优先排序，显示最新版本、发布日期、已装未装；`A` 查看详情并安装 / 更新 |
+| **重启引导** | 一键把 `sdmc:/atmosphere/reboot_payload.bin` 更新为 hekate payload 并设置 `bootwait=15`，随后重启进入 hekate 菜单（可直接进 Tools → USB Mass Storage）。`X` 仅准备文件不重启 |
+| **诊断** | 大气层主包 / fusee / hbl / exefs_patches / 系统模块 / emuMMC / 真实 NAND 空间 / 联网 / 崩溃报告等检查；按 `A` 查看详情、错误码对照表与崩溃报告 |
+| **关于** | 版本、用途、数据来源、备份与恢复说明、语言说明 |
 
 ### 按键
 
 ```
 ← →      切换页面
 ↑ ↓      移动选择
-A        打开详情（崩溃页会同时导出 txt 到 switch/PluginManager/）
-B        返回
+A        打开详情 / 安装 / 确认
+B        返回 / 关闭弹窗
+X        检查更新（已装页）/ 启用停用模块（已装详情）/ 仅准备引导文件（重启引导）
 Y        切换语言（中文 → English → Русский）
 +        退出
 ```
+
+触屏可用：点侧栏切页、点语言胶囊切换、点列表行选择/打开、点底部键位等同按键；重启确认框默认选中「取消」。
+
+---
+
+## 3.1.0 重点修复
+
+1. **重启到 hekate 进入正版系统**：旧版未向 `bpc:ams` 发送 payload 就调用 `spsmShutdown`。现按 Atmosphère `reboot_to_payload` 顺序实现：校验机型（仅 Erista / Mariko）→ 读取 payload 到 0x24000 对齐缓冲（hekate 6.5.6 为 110268 字节）→ `bpc:ams` 65001 发送 → `spsmShutdown(true)`；失败时回退 `bpc` 关机并恢复 `sm` 服务，toast 显示错误码。每次覆盖前把旧 `reboot_payload.bin` / `hekate_ipl.ini` 备份为 `.bak`。
+2. **联网 / 下载不可用**：旧版 JSON 解析不能处理带空格 / 转义 / `\uXXXX` 的 GitHub 响应。现新增无依赖 `ghjson` 解析器（含代理对转 UTF-8、API 错误 `message` 透出），网络层重写为直连 + 双镜像回退、12s 超时、重定向与 HTTP 状态检查、可读错误（DNS / 超时 / 403 限流）；下载写 `.part`，校验 Content-Length 后原子替换。
+3. **安装 / 解压安全**：解压前检查每个路径（拒绝 `..`、绝对路径、盘符、`__MACOSX`、`._*`），限制单文件大小与条目数；覆盖前把旧文件备份到 `sdmc:/switch/PluginManager/backup/<插件key>/`；写入先 `.pmtmp` 再 rename；资产选择修正 DBI 等仓库误选 `latest.zip` 的问题。
 
 ---
 
 ## 安装
 
-1. 编译出 `PluginManager.nro`（见下）。
+1. 获取 `PluginManager.nro`（Release 资产或自行编译）。
 2. 拷到卡上：`sdmc:/switch/PluginManager.nro`。
-3. 相册 → hbmenu → 运行。用 Atmosphère 的 title override 也能从主界面直接启动。
+3. 相册 → hbmenu → 运行；也可用 Atmosphère title override 从主界面启动。
 
-导出的崩溃摘要会写到 `sdmc:/switch/PluginManager/crash_<报告名>.txt`，里面带一条 GitHub 搜索链接，拷到电脑上一搜就有对应 issue。
+备份目录：`sdmc:/switch/PluginManager/backup/`；崩溃报告导出：`sdmc:/switch/PluginManager/crash_<报告名>.txt`。
 
 ---
 
 ## 编译
 
-需要 devkitPro + devkitA64 + libnx。
+### GitHub Actions（推荐）
+
+`push` 到 `main` 或手动 `workflow_dispatch` 触发 `.github/workflows/build.yml`：容器 `devkitpro/devkita64:latest`，先跑宿主单测 `tools/net_test.cpp`（26 项断言），再 `make -j` 产出 `PluginManager.nro` 并上传 artifact `PluginManager-nro`。仓库需自动安装 `switch-curl` / `switch-mbedtls`。
+
+### 本地 devkitPro
 
 ```bash
-# 1) 装 devkitPro（macOS/Linux）
-sudo dkp-pacman -Syu
-sudo dkp-pacman -S switch-dev
-
-# 2) 编译
+sudo dkp-pacman -S switch-dev switch-curl switch-mbedtls
 export DEVKITPRO=/opt/devkitpro
-./build.sh          # 产物：PluginManager.nro
+./build.sh            # 或 make -j
+# 宿主单测（任意 g++）
+g++ -std=c++17 -Wall -Wextra -Isource tools/net_test.cpp source/ghjson.cpp -o /tmp/net_test && /tmp/net_test
 ```
 
-Windows 用 devkitPro 安装器勾选 Switch development，然后在 MSYS2 里 `make`。
-
-改了文案（`source/strings.cpp` / `source/app.cpp`）之后要重新生成字库，否则新出现的汉字不会被渲染：
+改了 `source/strings.cpp` / `source/app.cpp` 中出现的汉字后需重新生成字库：
 
 ```bash
 pip install pillow
 python3 tools/gen_font.py     # 重新生成 source/font_data.cpp
 ```
 
-`build.sh` 支持 `REGEN_FONT=1 ./build.sh` 一步完成。
-
 ---
 
 ## 维护插件数据库
 
-全部数据在 `source/strings.cpp` 的 `kDb[]` 里，一条一个插件：
+全部数据在 `source/strings.cpp` 的 `kDb[]`，一条一个插件：
 
 ```cpp
 { "420000000000000B",                  // Title ID（工具类留空串）
   "sys-patch",                         // 显示名
-  "1.6.3.0",                           // 最新版本
+  "1.6.3.0",                           // 兜底最新版本
   "2026-10-19",                        // 最新发布日期
   "https://github.com/Impeeza/sys-patch",
   { "中文简介", "English desc", "Русский" },
   KIND_SYSMOD,                         // KIND_SYSMOD / KIND_OVERLAY / KIND_TOOL
-  1 },                                 // 1 = 推荐必装
+  1,                                   // 1 = 推荐必装
+  0x4176E9, 0x284A96, 0x0E1430 },      // RGB24 图标色（仅蓝色系低饱和明度阶）
 ```
 
-改完记得跑一次 `tools/gen_font.py`（俄文/中文新字要进字库）。
-
-判断“可能过期”的规则：`exefs.nsp` 的文件日期 + 40 天 < 数据库发布日期。这是启发式判断——文件日期来自解压时保留的时间戳，所以只作提示，不作断言。
+联网后最新版本由 GitHub Release 实时覆盖，`kDb` 中的版本仅作离线兜底。改完记得跑 `tools/gen_font.py`。
 
 ---
 
-## 已验证 / 未验证
+## 已实现 / 验证与已知限制
 
-已经验证（在 macOS 上跑过主机端测试）：
+已验证：
 
-- `font.cpp` + 生成的字库可独立编译运行，中文/俄文/拉丁都能正确渲染、换行、测宽
-- 全部文案共 34143 个字符，字库里 **0 缺失**
-- `app.cpp` 用 libnx 桩头文件做过 `-fsyntax-only` 全量语法检查，无错误
+- 宿主端单元测试：`net_test` 26/26 通过（JSON 空格 / 紧凑 / 混合空白 / 代理对 / 转义 / 错误 JSON / API message / `netCleanTag`）
+- 宿主端整套 UI 渲染（libnx 桩）1280×720 截图 14 张，位于 `preview/`，中 / 英 / 俄界面无重叠、无截断
+- GitHub Actions 实际编译产出 3.1.0 的 `PluginManager.nro`
 
-未验证：
+已知限制 / 待真机验证：
 
-- **尚未用 devkitA64 真正链接成 `.nro`**（本机没有 devkitPro 且无 sudo）。首次 `make` 若有报错，多半集中在 libnx 头文件路径或 `framebuffer*` 的签名上，把报错发过来我改。
-
----
-
-## 已知限制
-
-- **不联网。** Switch 端不做 HTTP，插件版本对照靠内置数据库；崩溃报告的“查资料”方式是导出 txt + 搜索链接。
-- 数据库是编译期固化的，更新要重新编译（这是刻意的：避免运行时依赖和 TLS 复杂度）。
-- 崩溃报告 `.bin` 是 Atmosphère 的私有序列化格式，这里只做字符串抽取和模式匹配，不解析结构。
-- 版本号不做二进制解析（多数 sysmodule 的 NPDM 版本字段是 0.0.0），改用“文件日期 vs 数据库日期”推断。
+- **重启到 hekate 与联网下载需在真机实测**（宿主无法模拟 `bpc:ams` / `spsm` 与真实网络）；若重启失败，界面会 toast 错误码
+- **TLS 证书校验关闭**：Switch 无系统 CA 库，当前未内置根证书（3.2 评估）。请知悉中间人风险
+- 下载 / 检查更新在主线程同步执行（applet 模式下内存吃紧，线程化列入 3.2）；大文件下载期间界面不响应按键
+- 崩溃 `.bin` 仅做字符串抽取与模式匹配，不解析内部结构
+- 版本号不做 NPDM 二进制解析，以「文件日期 + 40 天 < 数据库日期」作为可能过期的启发式提示
+- 图形化回滚界面未做：旧文件备份在 `switch/PluginManager/backup/`，需手动拷回
 
 ---
 
@@ -115,74 +121,20 @@ python3 tools/gen_font.py     # 重新生成 source/font_data.cpp
 
 ```
 source/
-  font.h / font.cpp      位图字体渲染（UTF-8 解码、测宽、换行）
-  font_data.cpp          自动生成的字库（勿手改）
-  strings.h / strings.cpp 三语文案 + 插件数据库
-  app.cpp                界面与逻辑（扫描、崩溃解析、绘制、按键）
+  app.cpp                 UI 与业务逻辑（五页、热区、确认框、诊断、崩溃）
+  net.h / net.cpp         网络层（GET 文本 / 下载 / 镜像回退 / 原子落盘）
+  ghjson.h / ghjson.cpp   零依赖 JSON DOM 解析（GitHub Release）
+  unzip.h / unzip.cpp     安全解压（路径校验 / 备份 / 单根目录剥离）
+  strings.h / strings.cpp 三语文案 + 插件数据库（kDb）
+  font.h / font.cpp       位图字体渲染（UTF-8、按词换行）
+  font_data.cpp           自动生成的字库（勿手改）
 tools/
-  gen_font.py            从系统 CJK 字体生成 font_data.cpp
-  host_test.cpp          主机端字体冒烟测试
-Makefile                 标准 libnx 模板
-build.sh                 一键构建
-icon.jpg                 应用图标
+  net_test.cpp            宿主单测（JSON / 版本标签）
+  gen_font.py             从系统字体生成 font_data.cpp
+docs/
+  REVIEW-3.1.md           七角色评审汇总纪要（3.1.0 依据）
+  reviews/                项目经理 / UI / 程序员 / 玩家 / NS 工程师 / 任天堂程序员 / 插件工程师原始评审
+preview/                  1280×720 宿主渲染预览图（14 张）
+.github/workflows/build.yml
+Makefile / build.sh / icon.jpg
 ```
-
----
-
-## 编译路线（国内网络实测）
-
-`pkg.devkitpro.org` 的每个包（含 keyring、数据库、源码包）在国内直连一律返回 **403 Cloudflare 拦截**，清华 / 中科大 / 阿里 / 上交 / 南大 / 北外镜像都没有 devkitPro 同步。所以“本地装 devkitPro”这条路必须有代理，否则一定卡在 `dkp-pacman -Syu`。
-
-### 路线 A：GitHub Actions（推荐，本地零依赖）
-
-不需要在自己电脑装任何东西，用 GitHub 的海外机器编译。
-
-1. 建一个空仓库（Private 也可以）。
-2. 把本工程整个文件夹拖进网页上传，或本地：
-
-   ```bash
-   cd SwitchPluginManager
-   git init && git add . && git commit -m "init"
-   git branch -M main
-   git remote add origin https://github.com/<你的账号>/<仓库名>.git
-   git push -u origin main
-   ```
-
-3. 进仓库 → **Actions** → `build-nro` → 等 2～4 分钟。
-4. 打开这次运行 → 页面底部 **Artifacts** → 下载 `PluginManager-nro.zip`，里面就是 `PluginManager.nro`。
-
-工作流已内含（`.github/workflows/build.yml`），用的是官方镜像 `devkitpro/devkita64`，不需要再配任何密钥。
-
-### 路线 B：本地装 devkitPro（需要代理）
-
-```bash
-# 1) 装 pacman（安装包已放在桌面：devkitpro-pacman-installer.pkg，双击即可）
-sudo installer -pkg ~/Desktop/devkitpro-pacman-installer.pkg -target /
-
-# 2) 关键：让 pacman 走代理，否则 403
-export https_proxy=http://127.0.0.1:7890
-export http_proxy=http://127.0.0.1:7890
-
-# 3) 拉包
-sudo -E /opt/devkitpro/pacman/bin/pacman -Syu
-sudo -E /opt/devkitpro/pacman/bin/pacman -S switch-dev
-
-# 4) 编译
-export DEVKITPRO=/opt/devkitpro
-./build.sh
-```
-
-Apple Silicon 若报 `bad CPU type`，先 `softwareupdate --install-rosetta`。
-
-### 路线 C：Windows 那台
-
-devkitPro 安装器勾选 “Switch development”，然后在 MSYS2 里进工程目录执行 `make -j8`。同样受 403 影响，需要代理。
-
-### 编完怎么装
-
-```bash
-# 卡挂载在 /Volumes/SWITCH SD
-cp PluginManager.nro "/Volumes/SWITCH SD/switch/"
-```
-
-Switch 上：相册 → hbmenu → Plugin Manager。

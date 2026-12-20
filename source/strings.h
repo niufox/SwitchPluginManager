@@ -1,6 +1,8 @@
 #pragma once
 #include <stdint.h>
 
+#define PM_VERSION "3.1.0"
+
 enum { LNG_ZH = 0, LNG_EN = 1, LNG_RU = 2, LNG_COUNT = 3 };
 
 // 插件类型
@@ -20,7 +22,7 @@ struct DbEntry {
     int kind;
     int essential;                   // 1 = 推荐必装
     const char* icon;                // 2~3 字符图标字
-    uint32_t    color;               // 图标底色
+    uint32_t    color;               // 图标底色（NEXUS 同色系低饱和明度阶）
     const char* asset_hint;          // 从 release 资产里挑文件时优先匹配的关键词（小写）
 };
 
@@ -58,6 +60,12 @@ enum {
     S_D_PKG, S_D_FUSEE, S_D_HBL, S_D_PATCH, S_D_MODS, S_D_NCA, S_D_FREE, S_D_DNS, S_D_CRASH, S_D_ERR,
     S_A_FUSEE, S_A_HBL, S_A_PATCH, S_A_NCA, S_A_FREE, S_A_ERRTABLE,
     S_ERRTABLE_TXT,
+
+    // 3.1 新增
+    S_RB_BADPAYLOAD, S_RB_PREPARED, S_RB_PREP_FAIL, S_RB_REBOOTING, S_RB_FAIL,
+    S_RB_CONFIRM_TITLE, S_RB_CONFIRM_BODY, S_RB_CONFIRM_YES, S_RB_CONFIRM_NO, S_RB_TARGET,
+    S_CRASH_VIEW, S_CRASH_MORE, S_FAIL, S_BAK_NOTE, S_EMPTY_HINT, S_RB_MODEL,
+    S_LEVEL_INFO, S_HINT_BOOT, S_HINT_DIAG, S_HINT_ABOUT,
     S_COUNT
 };
 

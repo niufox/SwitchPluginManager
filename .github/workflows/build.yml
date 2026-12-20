@@ -28,6 +28,12 @@ jobs:
             dkp-pacman -S --noconfirm --needed switch-curl switch-mbedtls
           fi
 
+      - name: Host unit tests (ghjson / netCleanTag)
+        run: |
+          command -v g++ >/dev/null 2>&1 || dkp-pacman -S --noconfirm --needed gcc
+          g++ -std=c++17 -Wall -Wextra -Isource tools/net_test.cpp source/ghjson.cpp -o /tmp/net_test
+          /tmp/net_test
+
       - name: Build
         run: |
           make -j"$(nproc)"

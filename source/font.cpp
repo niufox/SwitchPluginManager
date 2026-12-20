@@ -17,9 +17,20 @@ int font_utf8_next(const char* s, uint32_t* cp)
     const unsigned char* p = (const unsigned char*)s;
     if (p[0] == 0) { *cp = 0; return 0; }
     if (p[0] < 0x80) { *cp = p[0]; return 1; }
-    if ((p[0] & 0xE0) == 0xC0) { *cp = ((p[0] & 0x1Fu) << 6) | (p[1] & 0x3Fu); return 2; }
-    if ((p[0] & 0xF0) == 0xE0) { *cp = ((p[0] & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu); return 3; }
-    if ((p[0] & 0xF8) == 0xF0) { *cp = ((p[0] & 0x07u) << 18) | ((p[1] & 0x3Fu) << 12) | ((p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu); return 4; }
+    // 先确认后续字节存在且是 10xxxxxx 续字节，避免截断串越界读
+    if ((p[0] & 0xE0) == 0xC0 && (p[1] & 0xC0) == 0x80) {
+        *cp = ((uint32_t)(p[0] & 0x1F) << 6) | (uint32_t)(p[1] & 0x3F);
+        return 2;
+    }
+    if ((p[0] & 0xF0) == 0xE0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80) {
+        *cp = ((uint32_t)(p[0] & 0x0F) << 12) | ((uint32_t)(p[1] & 0x3F) << 6) | (uint32_t)(p[2] & 0x3F);
+        return 3;
+    }
+    if ((p[0] & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80) {
+        *cp = ((uint32_t)(p[0] & 0x07) << 18) | ((uint32_t)(p[1] & 0x3F) << 12) |
+              ((uint32_t)(p[2] & 0x3F) << 6) | (uint32_t)(p[3] & 0x3F);
+        return 4;
+    }
     *cp = 0xFFFD;
     return 1;
 }
@@ -127,6 +138,22 @@ int font_draw_wrapped(uint8_t* base, int stride, int sw, int sh,
 
         const GlyphInfo* g = font_find(cp);
         int gw = g ? g->adv : FONT_LINE_H / 2;
+
+        // 英文/URL 按词换行：行尾放不下的整个 ASCII 词移到下一行，避免把 bootwait / hbl.nsp 拆开
+        if (cp > 0x20 && cp < 0x7F && penx > 0 && (li == 0 || line[li - 1] == ' ')) {
+            int wordW = 0;
+            const char* q = s;
+            while (*q) {
+                uint32_t c2 = 0;
+                int n2 = font_utf8_next(q, &c2);
+                if (!n2 || c2 <= 0x20 || c2 >= 0x7F) break;
+                const GlyphInfo* g2 = font_find(c2);
+                wordW += g2 ? g2->adv : FONT_LINE_H / 2;
+                q += n2;
+            }
+            if (penx + wordW > maxw && wordW <= maxw) flush();
+        }
+
         if (penx + gw > maxw) {
             flush();
             if (cp == ' ') { s += n; continue; }

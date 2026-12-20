@@ -1,42 +1,57 @@
 // GitHub API 查询 + 文件下载（libcurl，mbedTLS）
+// 3.1: 重写 JSON 解析（ghjson.cpp）、增加重试/超时/镜像回退/真实进度与可读错误
 #include <switch.h>
 #include <curl/curl.h>
 
 #include <cstring>
 #include <cstdio>
 #include <string>
+#include <vector>
 #include "net.h"
+#include "ghjson.h"
 
 static bool g_inited = false;
 static bool g_ok     = false;
 
+static const char* kUA = "PluginManager-Switch/3.1";
+static const char* kMirrors[] = {
+    "",                        // 直连优先
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+};
+
+static const char* curlErrText(CURLcode rc)
+{
+    switch (rc) {
+    case CURLE_COULDNT_RESOLVE_HOST: return "DNS failed";
+    case CURLE_COULDNT_CONNECT:      return "connect failed";
+    case CURLE_OPERATION_TIMEDOUT:   return "timeout";
+    case CURLE_SSL_CONNECT_ERROR:    return "TLS handshake failed";
+    case CURLE_PEER_FAILED_VERIFICATION: return "TLS verify failed";
+    case CURLE_PARTIAL_FILE:         return "transfer incomplete";
+    case CURLE_WRITE_ERROR:          return "write failed";
+    case CURLE_GOT_NOTHING:          return "empty reply";
+    case CURLE_TOO_MANY_REDIRECTS:   return "too many redirects";
+    default:                         return curl_easy_strerror(rc);
+    }
+}
+
+static std::string hostOf(const std::string& url)
+{
+    size_t p = url.find("://");
+    size_t a = (p == std::string::npos) ? 0 : p + 3;
+    size_t b = url.find('/', a);
+    std::string h = (b == std::string::npos) ? url.substr(a) : url.substr(a, b - a);
+    return h;
+}
+
 static size_t writeCb(char* p, size_t sz, size_t n, void* ud)
 {
     std::string* s = (std::string*)ud;
-    s->append(p, sz * n);
-    return sz * n;
-}
-
-// 从 JSON 里取 "key":"value"
-static std::string jsonStr(const std::string& js, const char* key, size_t from = 0)
-{
-    std::string pat = std::string("\"") + key + "\":\"";
-    size_t p = js.find(pat, from);
-    if (p == std::string::npos) return std::string();
-    p += pat.size();
-    std::string out;
-    while (p < js.size() && js[p] != '"') {
-        if (js[p] == '\\' && p + 1 < js.size()) {
-            char c = js[p + 1];
-            if (c == 'n') out += '\n';
-            else if (c == 't') out += '\t';
-            else out += c;
-            p += 2;
-            continue;
-        }
-        out += js[p++];
-    }
-    return out;
+    size_t len = sz * n;
+    if (s->size() + len > 4u * 1024u * 1024u) return 0;   // 防御异常大响应
+    s->append(p, len);
+    return len;
 }
 
 bool netInit()
@@ -64,21 +79,54 @@ void netExit()
     g_ok = false;
 }
 
-std::string netCleanTag(const std::string& tag)
+static bool httpGetOnce(const std::string& url, std::string* body,
+                        long* statusOut, std::string* err)
 {
-    size_t i = 0;
-    while (i < tag.size() && (tag[i] == 'v' || tag[i] == 'V')) i++;
-    std::string s = tag.substr(i);
-    std::string out;
-    int dots = 0;
-    for (size_t k = 0; k < s.size(); k++) {
-        char c = s[k];
-        if (c >= '0' && c <= '9') out += c;
-        else if (c == '.' && dots < 2) { out += '.'; dots++; }
-        else break;
+    body->clear();
+    *statusOut = 0;
+    CURL* h = curl_easy_init();
+    if (!h) { if (err) *err = "curl init failed"; return false; }
+
+    struct curl_slist* hdrs = nullptr;
+    hdrs = curl_slist_append(hdrs, (std::string("User-Agent: ") + kUA).c_str());
+    hdrs = curl_slist_append(hdrs, "Accept: application/vnd.github+json");
+
+    curl_easy_setopt(h, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, writeCb);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, body);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT, 12L);
+    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 6L);
+    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(h, CURLOPT_MAXREDIRS, 5L);
+    curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L);
+    curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+
+    CURLcode rc = curl_easy_perform(h);
+    long code = 0;
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+    curl_slist_free_all(hdrs);
+    curl_easy_cleanup(h);
+    *statusOut = code;
+
+    if (rc != CURLE_OK) {
+        if (err) {
+            char b[128];
+            snprintf(b, sizeof(b), "%s (curl %d)", curlErrText(rc), (int)rc);
+            *err = b;
+        }
+        return false;
     }
-    while (!out.empty() && out[out.size() - 1] == '.') out.erase(out.size() - 1);
-    return out;
+    if (code != 200) {
+        if (err) {
+            char b[96];
+            snprintf(b, sizeof(b), "HTTP %ld%s", code, code == 403 ? " rate limit" : "");
+            *err = b;
+        }
+        return false;
+    }
+    return true;
 }
 
 bool netFetchLatest(const char* repo, ReleaseInfo* out)
@@ -86,132 +134,205 @@ bool netFetchLatest(const char* repo, ReleaseInfo* out)
     if (!out) return false;
     out->ok = false;
     out->assets.clear();
-    if (!repo || !*repo) return false;
-    if (!netInit()) return false;
+    out->err.clear();
+    if (!repo || !*repo) { out->err = "empty repo"; return false; }
+    if (!netInit()) { out->err = "network init failed"; return false; }
 
-    CURL* h = curl_easy_init();
-    if (!h) return false;
+    std::string direct = std::string("https://api.github.com/repos/") + repo + "/releases/latest";
+    std::string lastErr;
+    std::string body;
 
-    std::string url = std::string("https://api.github.com/repos/") + repo + "/releases/latest";
-    std::string buf;
+    for (size_t m = 0; m < sizeof(kMirrors) / sizeof(kMirrors[0]); m++) {
+        std::string base = direct;
+        if (kMirrors[m][0]) base = std::string(kMirrors[m]) + direct;
+        int tries = (m == 0) ? 2 : 1;
 
-    struct curl_slist* hdrs = nullptr;
-    hdrs = curl_slist_append(hdrs, "User-Agent: PluginManager-Switch/3.0");
-    hdrs = curl_slist_append(hdrs, "Accept: application/vnd.github+json");
-
-    curl_easy_setopt(h, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
-    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, writeCb);
-    curl_easy_setopt(h, CURLOPT_WRITEDATA, &buf);
-    curl_easy_setopt(h, CURLOPT_TIMEOUT, 15L);
-    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 8L);
-    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
-
-    CURLcode rc = curl_easy_perform(h);
-    long code = 0;
-    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
-    curl_slist_free_all(hdrs);
-    curl_easy_cleanup(h);
-
-    if (rc != CURLE_OK || code != 200 || buf.empty()) return false;
-
-    out->tag  = netCleanTag(jsonStr(buf, "tag_name"));
-    out->date = jsonStr(buf, "published_at");
-    if (out->date.size() >= 10) out->date = out->date.substr(0, 10);
-    out->url  = jsonStr(buf, "html_url");
-    out->body = jsonStr(buf, "body");
-    if (out->body.size() > 400) out->body = out->body.substr(0, 400);
-
-    // 资产列表：只取 browser_download_url，文件名从 URL 末尾截
-    size_t p = 0;
-    for (int guard = 0; guard < 40; guard++) {
-        std::string u = jsonStr(buf, "browser_download_url", p);
-        if (u.empty()) break;
-        size_t q = buf.find("\"browser_download_url\":\"" + u + "\"", p);
-        p = (q == std::string::npos) ? buf.size() : q + 1;
-        AssetInfo a;
-        a.url = u;
-        size_t sl = u.find_last_of('/');
-        a.name = (sl == std::string::npos) ? u : u.substr(sl + 1);
-        out->assets.push_back(a);
+        for (int t = 0; t < tries; t++) {
+            std::string err;
+            long code = 0;
+            if (!httpGetOnce(base, &body, &code, &err)) {
+                lastErr = err + " @" + hostOf(base);
+                continue;
+            }
+            ReleaseInfo tmp;
+            if (ghParseRelease(body, &tmp)) {
+                tmp.err.clear();
+                *out = tmp;
+                return true;
+            }
+            lastErr = tmp.err.empty() ? "parse failed" : tmp.err;
+            break;   // 200 但解析失败：镜像内容相同，换下一候选意义不大，但仍尝试其他镜像
+        }
     }
 
-    out->ok = !out->tag.empty();
-    return out->ok;
+    out->err = lastErr.empty() ? "network failed" : lastErr;
+    return false;
 }
 
 // ------------------------------------------------------------------ 下载
 struct DlCtx {
-    FILE* f;
-    NetProgressFn cb;
-    size_t now;
-    size_t lastCb;
+    FILE* f = nullptr;
+    NetProgressFn cb = nullptr;
+    size_t total = 0;
+    size_t lastCb = 0;
+    size_t bytes = 0;
+    bool writeErr = false;
 };
 
 static size_t dlWriteCb(char* p, size_t sz, size_t n, void* ud)
 {
     DlCtx* c = (DlCtx*)ud;
     size_t len = sz * n;
-    if (c->f) fwrite(p, 1, len, c->f);
-    c->now += len;
-    if (c->cb && (c->now - c->lastCb) >= 131072) {
-        c->lastCb = c->now;
-        c->cb(c->now, 0);
+    if (c->f) {
+        if (fwrite(p, 1, len, c->f) != len) {
+            c->writeErr = true;
+            return 0;
+        }
     }
+    c->bytes += len;
     return len;
 }
 
-bool netDownload(const std::string& url, const std::string& dest,
-                 NetProgressFn cb, std::string* err)
+static int dlXferCb(void* ud, curl_off_t dltotal, curl_off_t dlnow,
+                    curl_off_t, curl_off_t)
 {
-    if (!netInit()) { if (err) *err = "netInit"; return false; }
+    DlCtx* c = (DlCtx*)ud;
+    if (dltotal > 0) c->total = (size_t)dltotal;
+    if (c->cb) {
+        size_t now = (size_t)(dlnow > 0 ? dlnow : 0);
+        if (now >= c->lastCb + 65536 || (c->total > 0 && now >= c->total)) {
+            c->lastCb = now;
+            c->cb(now, c->total);
+        }
+    }
+    return 0;
+}
 
-    FILE* f = fopen(dest.c_str(), "wb");
-    if (!f) { if (err) *err = "open"; return false; }
+static bool moveFile(const std::string& from, const std::string& to)
+{
+    if (rename(from.c_str(), to.c_str()) == 0) return true;
+    // FAT 上目标存在时 rename 可能失败：删掉目标再试一次，最后退回流式拷贝
+    remove(to.c_str());
+    if (rename(from.c_str(), to.c_str()) == 0) return true;
+
+    FILE* fi = fopen(from.c_str(), "rb");
+    if (!fi) return false;
+    FILE* fo = fopen(to.c_str(), "wb");
+    if (!fo) { fclose(fi); return false; }
+    char buf[16384];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buf, 1, sizeof(buf), fi)) > 0) {
+        if (fwrite(buf, 1, n, fo) != n) { ok = false; break; }
+    }
+    if (ferror(fi)) ok = false;
+    fclose(fi);
+    fclose(fo);
+    if (ok) remove(from.c_str());
+    return ok;
+}
+
+static bool downloadOnce(const std::string& url, const std::string& part,
+                         NetProgressFn cb, std::string* err)
+{
+    FILE* f = fopen(part.c_str(), "wb");
+    if (!f) { if (err) *err = "open dest failed"; return false; }
 
     CURL* h = curl_easy_init();
-    if (!h) { fclose(f); if (err) *err = "curl"; return false; }
+    if (!h) { fclose(f); if (err) *err = "curl init failed"; return false; }
 
     DlCtx ctx;
     ctx.f = f;
     ctx.cb = cb;
-    ctx.now = 0;
-    ctx.lastCb = 0;
 
     struct curl_slist* hdrs = nullptr;
-    hdrs = curl_slist_append(hdrs, "User-Agent: PluginManager-Switch/3.0");
+    hdrs = curl_slist_append(hdrs, (std::string("User-Agent: ") + kUA).c_str());
 
     curl_easy_setopt(h, CURLOPT_URL, url.c_str());
     curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, dlWriteCb);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, &ctx);
-    curl_easy_setopt(h, CURLOPT_TIMEOUT, 180L);
+    curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, dlXferCb);
+    curl_easy_setopt(h, CURLOPT_XFERINFODATA, &ctx);
+    curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT, 600L);
     curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 10L);
+    curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 25L);
     curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(h, CURLOPT_MAXREDIRS, 6L);
     curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L);
     curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
     curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
 
     CURLcode rc = curl_easy_perform(h);
     long code = 0;
+    curl_off_t clen = -1;
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
-
-    fclose(f);
+    curl_easy_getinfo(h, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &clen);
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(h);
+    if (fflush(f) != 0) ctx.writeErr = true;
+    fclose(f);
 
-    if (rc != CURLE_OK || code >= 400 || ctx.now == 0) {
-        remove(dest.c_str());
-        if (err) {
-            char b[64];
-            snprintf(b, sizeof(b), "curl %d http %ld", (int)rc, code);
-            *err = b;
-        }
+    std::string why;
+    if (rc != CURLE_OK) {
+        char b[128];
+        snprintf(b, sizeof(b), "%s (curl %d)", curlErrText(rc), (int)rc);
+        why = b;
+    } else if (code < 200 || code >= 300) {
+        char b[64];
+        snprintf(b, sizeof(b), "HTTP %ld", code);
+        why = b;
+    } else if (ctx.writeErr) {
+        why = "write failed (SD full?)";
+    } else if (ctx.bytes == 0) {
+        why = "empty file";
+    } else if (clen > 0 && (curl_off_t)ctx.bytes != clen) {
+        char b[96];
+        snprintf(b, sizeof(b), "size mismatch %zu/%lld", ctx.bytes, (long long)clen);
+        why = b;
+    } else if (ctx.total > 0 && ctx.bytes < ctx.total) {
+        why = "transfer incomplete";
+    }
+
+    if (!why.empty()) {
+        remove(part.c_str());
+        if (err) *err = why;
         return false;
     }
-    if (cb) cb(ctx.now, ctx.now);
+    if (cb) cb(ctx.bytes, ctx.total ? ctx.total : ctx.bytes);
     return true;
+}
+
+bool netDownload(const std::string& url, const std::string& dest,
+                 NetProgressFn cb, std::string* err)
+{
+    if (err) err->clear();
+    if (!netInit()) { if (err) *err = "network init failed"; return false; }
+    if (url.empty() || dest.empty()) { if (err) *err = "bad request"; return false; }
+
+    std::string part = dest + ".part";
+    std::string lastErr;
+
+    for (size_t m = 0; m < sizeof(kMirrors) / sizeof(kMirrors[0]); m++) {
+        std::string u = url;
+        if (kMirrors[m][0]) u = std::string(kMirrors[m]) + url;
+        std::string e;
+        if (downloadOnce(u, part, cb, &e)) {
+            if (!moveFile(part, dest)) {
+                remove(part.c_str());
+                if (err) *err = "save failed";
+                return false;
+            }
+            return true;
+        }
+        lastErr = e + " @" + hostOf(u);
+        if (u == url && m == 0) {
+            // 直连失败，继续尝试镜像
+        }
+    }
+
+    if (err) *err = lastErr.empty() ? "download failed" : lastErr;
+    return false;
 }
