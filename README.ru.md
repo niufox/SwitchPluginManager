@@ -6,7 +6,7 @@
 
 [简体中文](README.md) | [English](README.en.md) | **Русский**
 
-Менеджер плагинов для Nintendo Switch, написанный на чистом libnx C++: управление установленными плагинами / оверлеями / утилитами и системными модулями, онлайн-проверка и установка рекомендуемых плагинов, перезагрузка в hekate, диагностика CFW с исправлением в один клик и экспорт fix.txt.
+Менеджер плагинов для Nintendo Switch, написанный на чистом libnx C++: управление установленными плагинами / оверлеями / утилитами и системными модулями, онлайн-проверка и установка рекомендуемых плагинов, перезагрузка в hekate, диагностика CFW с исправлением в один клик, экспорт fix.txt и встроенный LAN MCP-сервер для чтения/записи SD-карты из ИИ-клиентов.
 
 - Обновления / Releases: <https://github.com/niufox/SwitchPluginManager/releases>
 - Текущая версия: **v3.2.0** (лицензия MIT)
@@ -32,9 +32,15 @@
   mirrors=1
   direct_first=1
   custom_mirrors=
+  # встроенный MCP-сервер (запуск: вкладка MCP, кнопка A)
+  mcp_port=8765
+  mcp_token=
+  mcp_ro=0
+  mcp_allow_reboot=0
   ```
   - `mirrors=0` — только напрямую; `direct_first=1` — прямой первым, `0` — сначала зеркала.
   - `custom_mirrors=` — свои префиксы через запятую/точку с запятой (например `https://gh-proxy.com/`), всегда имеют приоритет.
+  - `mcp_port` — порт (8765); `mcp_token` — токен доступа (пусто = без авторизации, только доверенная LAN); `mcp_ro=1` — старт в режиме только чтения; `mcp_allow_reboot=1` — дополнительно открыть `reboot_to_hekate` (по умолчанию выкл).
 - Страница «О программе» показывает сетевые настройки, список зеркал и путь к конфигу на трёх языках.
 
 **Измерено 2026-12-20 через curl (тестовый файл 177 416 байт, sha256 `089ecb8c…`):**
@@ -92,6 +98,47 @@
 - В диагностике есть пункт «Совместимость плагинов с прошивкой»; на странице «О программе» — текущая прошивка и сводка подходит/внимание/не подходит.
 - Полная таблица из 13 строк, ссылки на источники, дата проверки (2026-12-20) и примечания о расхождениях: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) (на английском и китайском).
 
+### 7. Встроенный MCP-сервер (чтение/запись SD-карты по LAN)
+В боковой панели появилась 5-я вкладка **MCP** («О программе» стала 6-й). Нажмите `A`, чтобы запустить на Switch лёгкий **Streamable HTTP MCP-сервер** (C++ / libnx sockets, без сторонних зависимостей): Claude Code, Codex, WorkBuddy и другие MCP-клиенты смогут напрямую читать и писать SD-карту.
+
+- **Эндпоинт**: `POST http://<LAN IP Switch>:8765/mcp` (JSON-RPC 2.0: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`). Ответ `Content-Type: application/json`; если клиент принимает только `text/event-stream`, возвращается одно SSE-событие (`event: message\ndata: {...}`); добавляется заголовок `Mcp-Session-Id`. `GET /mcp` → 405; `GET /` — страница состояния для браузера (имя сервиса, версия, список инструментов, флаги «только чтение»/reboot).
+- **Вкладка MCP**: работает/остановлен, LAN `IP:порт`, URL для вставки в клиент (при токене — также вариант `?key=`), токен, режим чтение/запись, всего запросов, последние 5 вызовов (время / OK·ERR / инструмент / мс / краткий итог). `A` пуск/стоп, `X` переключить чтение/запись, `Y` язык, `B`/`+` без изменений. При выходе (`+` или закрытие апплета) сервер останавливается и поток join. Поток сервера слушает в фоне (select с шагом 200 мс) и не блокирует UI 60 fps.
+- **Авторизация**: если `mcp_token` в `config.ini` задан, нужен `Authorization: Bearer <token>` или `?key=<token>`, иначе `401`. Пусто (по умолчанию) — без авторизации, только доверенная LAN. Чужой `Origin` → `403`.
+- **Инструменты** (все возвращают `content=[{type:"text", text:"..."}]`, ошибки — `isError:true` с понятным EN/ZH текстом; пути относительно корня SD `sdmc:`, `..` и другие префиксы устройств отклоняются):
+
+| Инструмент | Уровень | Описание |
+| --- | --- | --- |
+| `switch_info` | L0 чтение | Модель, прошивка, признаки Atmosphère (package3 / hekate / emuMMC), всего и свободно на SD |
+| `sd_list_dir(path, include_hidden?, max_entries?)` | L0 чтение | Список каталога: имя, тип, размер, mtime (`*.keys` и emuMMC скрыты) |
+| `sd_stat(path)` | L0 чтение | exists / type / size / mtime |
+| `sd_read_file(path, offset?, max_bytes?)` | L0 чтение | Текст как UTF-8, бинарные как base64; по умолчанию 64 КБ, максимум 256 КБ (бинарные 64 КБ), флаг `truncated` |
+| `sd_search(path, pattern, max_depth?, max_results?)` | L0 чтение | Рекурсивный поиск по маске имени (`*`, `?`); глубина 4 (≤8), результатов 100 (≤500) |
+| `diag_summary` | L0 чтение | Снимок 12 пунктов диагностики (уровень, детали, совет, исправимо) |
+| `export_fix_txt(save_to_sd?)` | L0 чтение | Возвращает полный fix.txt; `save_to_sd=true` пишет `sdmc:/fix.txt` (в режиме чтения запрещено) |
+| `sd_write_file(path, content, mode=overwrite\|append\|create)` | L1 запись | Существующий файл сначала копируется в `switch/PluginManager/backup/mcp/<время>/<путь>` (для `atmosphere/`, `bootloader/`, `switch/PluginManager/config.ini` — ещё копия `_b`); запись в `.pmtmp` и rename; `content` до 512 КБ, частями |
+| `sd_mkdir(path)` | L1 запись | Рекурсивное создание каталога |
+| `sd_move(src, dst)` / `sd_rename(src, dst)` | L2 запись | Перемещение/переименование; существующая цель — сначала бэкап |
+| `sd_delete(path)` | L2 запись | **Никогда не удаляет физически**: переносит в `switch/PluginManager/trash/<время>/<путь>` и возвращает путь |
+| `sd_restore(trash_path, dest?)` | L2 запись | Восстановление из корзины на прежнее место (или `dest`); существующая цель — бэкап |
+| `sd_unzip(zip_path, dest_dir)` | L2 запись | Распаковка zip; записи с path traversal отклоняются, перезаписанные файлы — в `backup/mcp/unzip` |
+| `reboot_to_hekate` (опция) | L3 | Только при `mcp_allow_reboot=1` и не в режиме чтения: переиспользует «подготовку загрузки + перезагрузку в hekate (USB)» |
+
+- **Безопасность**: чтение `*.keys` (prod.keys / title.keys / dev.keys) всегда запрещено; любой доступ к `/emuMMC/**` запрещён; запись/удаление/перемещение в `/Nintendo/**` запрещены; в режиме чтения все инструменты записи отвечают «read-only mode»; `sd_delete` только переносит в корзину с возможностью восстановления.
+- **Использование на консоли**: ① Switch и ПК в одной Wi‑Fi; ② откройте Plugin Manager из hbmenu (сеть один раз, чтобы узнать LAN IP); ③ вкладка **MCP**, нажмите `A` — появится `работает` и `http://192.168.x.x:8765/mcp`; ④ добавьте сервер **Streamable HTTP** в клиент:
+  - Claude Code: `claude mcp add --transport http switch-mcp http://192.168.x.x:8765/mcp` (с токеном добавьте `--header "Authorization: Bearer <token>"`)
+  - Codex (`~/.codex/config.toml`):
+    ```toml
+    [mcp_servers.switch]
+    url = "http://192.168.x.x:8765/mcp"
+    ```
+  - WorkBuddy / Cursor (`~/.workbuddy/mcp.json` или `~/.cursor/mcp.json`):
+    ```json
+    { "mcpServers": { "switch": { "url": "http://192.168.x.x:8765/mcp" } } }
+    ```
+  - Также можно открыть `http://192.168.x.x:8765/` в браузере или проверить `curl -X POST http://<ip>:8765/mcp -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`.
+  - Облачные клиенты без доступа к `192.168.x.x` (например, облачные коннекторы Claude Desktop) напрямую не подключатся — нужен локальный клиент или проброс порта.
+- **Тесты**: хост-тест `tools/mcp_test.cpp` покрывает JSON-RPC, чтение/запись/дозапись, удаление в корзину и восстановление, отказ path traversal, блокировку в режиме чтения, токен-авторизацию и реальный socket-смоук `POST /mcp`; CI запускает его при каждом push.
+
 ## Скриншоты
 
 | Рекоменд. (значки) | Детали (диапазон и источник) | Диагностика |
@@ -99,6 +146,8 @@
 | ![](docs/screenshots/ru/02-recommend.png) | ![](docs/screenshots/ru/03-detail-bad.png) | ![](docs/screenshots/ru/06-diag.png) |
 | Диалог загрузки | fix.txt → hekate UMS | О программе |
 | ![](docs/screenshots/ru/04-job-dialog.png) | ![](docs/screenshots/ru/05-fix-ums.png) | ![](docs/screenshots/ru/07-about.png) |
+| MCP работает (URL + журнал) | MCP только чтение (с токеном) | MCP остановлен |
+| ![](docs/screenshots/ru/08-mcp-running.png) | ![](docs/screenshots/ru/09-mcp-readonly.png) | ![](docs/screenshots/ru/10-mcp-stopped.png) |
 
 Больше: [`docs/screenshots/ru/`](docs/screenshots/ru/), [`docs/screenshots/zh/`](docs/screenshots/zh/), [`docs/screenshots/en/`](docs/screenshots/en/).
 
@@ -117,6 +166,7 @@
 | Детали | `A` установить/скачать (вкл/выкл для системных модулей); `B` назад; `X` очистить кэш в рекомендациях; `X` исправить в диагностике; `A` открыть отчёт о краше |
 | Диалог завершения загрузки | `A` установить сейчас; `B` позже (кэш сохраняется) |
 | Диалоги исправления / подсказки | `A` подтвердить (перезагрузка в hekate); `B` отмена/закрыть; в диалоге совместимости `←/→` переключает, по умолчанию «Отмена» |
+| MCP | `A` пуск/стоп сервера; `X` чтение/запись; `Y` язык; `+` выход (сервер останавливается) |
 
 Сенсорный экран также работает: касание боковой панели, строк списка, клавиш внизу и кнопок в диалогах.
 
@@ -149,6 +199,7 @@ make -j$(nproc)
 
 ```bash
 g++ -std=c++17 -Wall -Wextra -Isource tools/net_test.cpp source/ghjson.cpp -o /tmp/net_test && /tmp/net_test
+g++ -std=c++17 -Wall -Wextra -Isource tools/mcp_test.cpp source/mcp.cpp source/unzip.cpp -lz -lpthread -o /tmp/mcp_test && /tmp/mcp_test
 ```
 
 Push в `main` запускает GitHub Actions (`.github/workflows/build.yml`): хост-тесты, сборка и загрузка артефакта `PluginManager-nro`.
@@ -163,9 +214,11 @@ Push в `main` запускает GitHub Actions (`.github/workflows/build.yml`)
 - `source/compat.cpp` / `compat.h`: 13 записей совместимости и сравнение версий
 - `source/strings.cpp` / `strings.h`: строки zh/en/ru и база (13 рекомендуемых плагинов)
 - `source/unzip.cpp`: распаковка ZIP (выборочная и с бэкапом)
+- `source/mcp.cpp` / `mcp.h`: встроенный Streamable HTTP MCP-сервер (фоновый socket-поток, JSON-RPC, инструменты SD, корзина/бэкап/чтение/токен)
+- `tools/mcp_test.cpp`: хост-тесты MCP и socket-смоук
 - `docs/COMPATIBILITY.md`: источники совместимости, дата проверки и примечания
 - `docs/REVIEW-3.1.md`, `docs/reviews/`: архив ревью 3.1.0
-- `preview/`: 17 превью изображений 3.2.0
+- `preview/`: 25 превью изображений 3.2.0 (включая MCP стоп/работа/чтение на трёх языках)
 
 ## Благодарности
 

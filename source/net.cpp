@@ -104,7 +104,16 @@ static const char* kConfigTemplate =
     "direct_first=1\n"
     "# 自定义前缀镜像，逗号分隔；前缀后拼接原始 URL，例如：\n"
     "# custom_mirrors=https://gh-proxy.com/,https://gh-proxy.org/\n"
-    "custom_mirrors=\n";
+    "custom_mirrors=\n"
+    "# ---- 内置 MCP 服务器（MCP 页按 A 启动；退出应用即停止）----\n"
+    "# mcp_port: 监听端口（默认 8765）\n"
+    "mcp_port=8765\n"
+    "# mcp_token: 访问令牌，留空=免鉴权（仅限可信内网）；填写后需 Authorization: Bearer <token> 或 ?key=<token>\n"
+    "mcp_token=\n"
+    "# mcp_ro: 1=只读（只允许 L0 读取工具） 0=读写（默认）\n"
+    "mcp_ro=0\n"
+    "# mcp_allow_reboot: 1=额外暴露 reboot_to_hekate 工具（默认 0 不暴露）\n"
+    "mcp_allow_reboot=0\n";
 
 static void addMirror(std::vector<MirrorDef>& list, const std::string& prefixIn, bool apiCap, const std::string& nameIn)
 {

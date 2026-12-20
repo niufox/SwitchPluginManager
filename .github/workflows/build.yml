@@ -34,6 +34,13 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Isource tools/net_test.cpp source/ghjson.cpp -o /tmp/net_test
           /tmp/net_test
 
+      - name: Host unit + socket tests (MCP server)
+        run: |
+          command -v g++ >/dev/null 2>&1 || dkp-pacman -S --noconfirm --needed gcc
+          [ -f /usr/include/zlib.h ] || pacman -S --noconfirm --needed zlib
+          g++ -std=c++17 -Wall -Wextra -Isource tools/mcp_test.cpp source/mcp.cpp source/unzip.cpp -lz -lpthread -o /tmp/mcp_test
+          /tmp/mcp_test
+
       - name: Build
         run: |
           make -j"$(nproc)"

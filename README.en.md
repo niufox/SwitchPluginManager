@@ -6,7 +6,7 @@
 
 [简体中文](README.md) | **English** | [Русский](README.ru.md)
 
-A Nintendo Switch homebrew plugin manager written in pure libnx C++: manage installed plugins / overlays / tools and sysmodules, check and install recommended plugins online, reboot into hekate, and run CFW diagnostics with one-key fixes and fix.txt export.
+A Nintendo Switch homebrew plugin manager written in pure libnx C++: manage installed plugins / overlays / tools and sysmodules, check and install recommended plugins online, reboot into hekate, and run CFW diagnostics with one-key fixes and fix.txt export, plus a built-in LAN MCP server that lets AI clients read and write the SD card.
 
 - Releases / updates: <https://github.com/niufox/SwitchPluginManager/releases>
 - Current version: **v3.2.0** (MIT License)
@@ -32,9 +32,15 @@ A Nintendo Switch homebrew plugin manager written in pure libnx C++: manage inst
   mirrors=1
   direct_first=1
   custom_mirrors=
+  # built-in MCP server (press A on the MCP tab to start)
+  mcp_port=8765
+  mcp_token=
+  mcp_ro=0
+  mcp_allow_reboot=0
   ```
   - `mirrors=0` disables mirrors (direct only); `direct_first=1` puts direct first, `0` prefers mirrors.
   - `custom_mirrors=` accepts comma/semicolon-separated prefixes (e.g. `https://gh-proxy.com/`); custom entries always come first.
+  - `mcp_port` listening port (default 8765); `mcp_token` access token (empty = no auth, trusted LAN only); `mcp_ro=1` starts in read-only mode; `mcp_allow_reboot=1` additionally exposes `reboot_to_hekate` (off by default).
 - The About page shows network config, available mirrors and config path in all three languages.
 
 **Measured on 2026-12-20 with curl (test asset 177,416 bytes, sha256 prefix `089ecb8c`):**
@@ -92,6 +98,47 @@ Built-in data for 13 plugins (`source/compat.cpp`). At runtime the app reads the
 - Diagnostics has a “Plugin firmware fit” check; About shows current firmware plus a fit/note/unsupported summary.
 - Full 13-row table, source URLs, check date (2026-12-20) and data discrepancy notes: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
 
+### 7. Built-in MCP server (LAN SD-card read/write)
+The sidebar now has a 5th tab **MCP** (About moved to 6th). Press `A` to start a lightweight **Streamable HTTP MCP server** right on the Switch (C++ / libnx sockets, no third-party dependencies), so MCP-capable AI clients such as Claude Code, Codex and WorkBuddy can read and write the SD card directly.
+
+- **Endpoint**: `POST http://<Switch LAN IP>:8765/mcp` (JSON-RPC 2.0: `initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`). Responses use `Content-Type: application/json`; when the client only accepts `text/event-stream` a single SSE event is returned (`event: message\ndata: {...}`); an `Mcp-Session-Id` header is included. `GET /mcp` returns 405; `GET /` serves a browser-friendly status page (service name, version, tool list, read-only/reboot flags).
+- **MCP tab**: shows running/stopped, the LAN `IP:port`, the URL to paste into your client (plus the `?key=` form when a token is set), the access token, read-only/read-write mode, total requests, and the last 5 tool calls (time / OK·ERR / tool / ms / summary). `A` start/stop, `X` toggle read-only/read-write, `Y` language, `B`/`+` unchanged. Exiting the app (`+` or applet close) stops the server and joins the thread. The server thread accepts connections in the background (interruptible 200 ms select loop) and never blocks the 60 fps UI.
+- **Auth**: when `mcp_token` in `config.ini` is non-empty, requests must send `Authorization: Bearer <token>` or `?key=<token>`, otherwise `401`. Empty (default) = no auth, trusted LAN only. A foreign `Origin` header gets `403`.
+- **Tools** (all return `content=[{type:"text", text:"..."}]`, errors use `isError:true` with a readable EN/ZH message; paths are relative to the SD root `sdmc:` and `..` or other device prefixes are rejected):
+
+| Tool | Level | Description |
+| --- | --- | --- |
+| `switch_info` | L0 read | Model, firmware, Atmosphere clues (package3 / hekate config / emuMMC), SD total & free |
+| `sd_list_dir(path, include_hidden?, max_entries?)` | L0 read | Directory listing: name, type, size, mtime (`*.keys` and emuMMC hidden) |
+| `sd_stat(path)` | L0 read | exists / type / size / mtime |
+| `sd_read_file(path, offset?, max_bytes?)` | L0 read | Text as UTF-8, binary as base64; default 64 KB, max 256 KB (binary 64 KB), sets `truncated` |
+| `sd_search(path, pattern, max_depth?, max_results?)` | L0 read | Recursive filename glob (`*`, `?`); depth default 4 (max 8), results default 100 (max 500) |
+| `diag_summary` | L0 read | Snapshot of the 12 diagnostics (level, detail, advice, fixable) |
+| `export_fix_txt(save_to_sd?)` | L0 read | Returns the full fix.txt text; `save_to_sd=true` writes `sdmc:/fix.txt` (refused in read-only mode) |
+| `sd_write_file(path, content, mode=overwrite\|append\|create)` | L1 write | Existing target is backed up to `switch/PluginManager/backup/mcp/<timestamp>/<path>` (critical paths like `atmosphere/`, `bootloader/`, `switch/PluginManager/config.ini` get a second `_b` copy); writes `.pmtmp` then renames; `content` max 512 KB, written in chunks |
+| `sd_mkdir(path)` | L1 write | Recursive mkdir |
+| `sd_move(src, dst)` / `sd_rename(src, dst)` | L2 write | Move/rename; existing destination is backed up |
+| `sd_delete(path)` | L2 write | **Never physically deletes**: moves to `switch/PluginManager/trash/<timestamp>/<path>` and returns where it went |
+| `sd_restore(trash_path, dest?)` | L2 write | Restores from trash to the original path (or `dest`); existing destination is backed up |
+| `sd_unzip(zip_path, dest_dir)` | L2 write | Extracts a zip; traversal entries are rejected, overwritten files are backed up under `backup/mcp/unzip` |
+| `reboot_to_hekate` (optional) | L3 | Only exposed when `mcp_allow_reboot=1` and not read-only: reuses the Boot prepare + reboot-to-hekate(USB) flow |
+
+- **Safety**: reading `*.keys` (prod.keys / title.keys / dev.keys) is always refused; any access to `/emuMMC/**` is refused; writing/deleting/moving into `/Nintendo/**` is forbidden; in read-only mode every write tool answers "read-only mode"; `sd_delete` only moves to trash and can be restored.
+- **On-console usage**: ① connect Switch and PC to the same Wi-Fi; ② open Plugin Manager from hbmenu (network once so the LAN IP is known); ③ open the **MCP** tab and press `A` — it shows `running` and `http://192.168.x.x:8765/mcp`; ④ add a **Streamable HTTP** MCP server in your client:
+  - Claude Code: `claude mcp add --transport http switch-mcp http://192.168.x.x:8765/mcp` (append `--header "Authorization: Bearer <token>"` when a token is set)
+  - Codex (`~/.codex/config.toml`):
+    ```toml
+    [mcp_servers.switch]
+    url = "http://192.168.x.x:8765/mcp"
+    ```
+  - WorkBuddy / Cursor (`~/.workbuddy/mcp.json` or `~/.cursor/mcp.json`):
+    ```json
+    { "mcpServers": { "switch": { "url": "http://192.168.x.x:8765/mcp" } } }
+    ```
+  - You can also open `http://192.168.x.x:8765/` in a browser, or self-test with `curl -X POST http://<ip>:8765/mcp -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`.
+  - Cloud-only clients that cannot reach `192.168.x.x` (e.g. Claude Desktop cloud connectors) cannot connect directly; use a local client or port forwarding.
+- **Tests**: host-side `tools/mcp_test.cpp` covers JSON-RPC dispatch, read/write/append, delete-to-trash + restore, traversal refusal, read-only blocking, token auth, and a real-socket `POST /mcp` smoke test; CI runs it on every push.
+
 ## Screenshots
 
 | Recommend (badges) | Detail (range & source) | Install gate |
@@ -99,6 +146,8 @@ Built-in data for 13 plugins (`source/compat.cpp`). At runtime the app reads the
 | ![](docs/screenshots/en/02-recommend.png) | ![](docs/screenshots/en/03-detail-note.png) | ![](docs/screenshots/en/04-detail-bad.png) |
 | Job dialog | fix.txt guide | About (firmware & fit summary) |
 | ![](docs/screenshots/en/05-job-dialog.png) | ![](docs/screenshots/en/06-fix-ums.png) | ![](docs/screenshots/en/08-about.png) |
+| MCP running (URL + call log) | MCP read-only with token | MCP stopped |
+| ![](docs/screenshots/en/08-mcp-running.png) | ![](docs/screenshots/en/09-mcp-readonly.png) | ![](docs/screenshots/en/07-mcp-stopped.png) |
 
 More: [`docs/screenshots/en/`](docs/screenshots/en/), [`docs/screenshots/zh/`](docs/screenshots/zh/), [`docs/screenshots/ru/`](docs/screenshots/ru/).
 
@@ -117,6 +166,7 @@ More: [`docs/screenshots/en/`](docs/screenshots/en/), [`docs/screenshots/zh/`](d
 | Detail | `A` install/download (enable/disable for installed sysmodules); `B` back; `X` clean cache in Recommend detail; `X` one-key fix in Diagnostics detail; `A` view crash report |
 | Job finished dialog | `A` install now; `B` later (cache kept) |
 | Fix / guide dialogs | `A` confirm (reboot to hekate); `B` cancel/close; firmware confirm dialog `←/→` to switch, cancel is default |
+| MCP | `A` start/stop server; `X` toggle read-only/read-write; `Y` language; `+` exit (stops the server) |
 
 Touch works too: tap the sidebar to switch tabs, tap rows for details, tap footer keys like buttons, tap dialog buttons.
 
@@ -149,6 +199,7 @@ Host unit tests (no devkitPro needed):
 
 ```bash
 g++ -std=c++17 -Wall -Wextra -Isource tools/net_test.cpp source/ghjson.cpp -o /tmp/net_test && /tmp/net_test
+g++ -std=c++17 -Wall -Wextra -Isource tools/mcp_test.cpp source/mcp.cpp source/unzip.cpp -lz -lpthread -o /tmp/mcp_test && /tmp/mcp_test
 ```
 
 Pushing to `main` triggers GitHub Actions (`.github/workflows/build.yml`): host tests, build, and upload of the `PluginManager-nro` artifact.
@@ -163,9 +214,11 @@ Screenshots are rendered by a host stub for documentation only (not part of the 
 - `source/compat.cpp` / `compat.h`: 13 compatibility entries and version comparison
 - `source/strings.cpp` / `strings.h`: zh/en/ru strings and database (13 recommended plugins)
 - `source/unzip.cpp`: ZIP extraction (selective extraction and backup)
+- `source/mcp.cpp` / `mcp.h`: built-in Streamable HTTP MCP server (background socket thread, JSON-RPC, SD tools, trash/backup/read-only/token)
+- `tools/mcp_test.cpp`: MCP host unit + real-socket smoke tests
 - `docs/COMPATIBILITY.md`: compatibility sources, check date and notes
 - `docs/REVIEW-3.1.md`, `docs/reviews/`: 3.1.0 review archive
-- `preview/`: 17 preview images for 3.2.0
+- `preview/`: 25 preview images for 3.2.0 (incl. MCP stopped/running/read-only in three languages)
 
 ## Credits
 

@@ -6,7 +6,7 @@
 
 **简体中文** | [English](README.en.md) | [Русский](README.ru.md)
 
-一个纯 libnx C++ 编写的 Nintendo Switch 自制插件管家：管理已安装插件/覆盖菜单/工具与系统模块，在线检查与安装推荐插件，重启引导到 hekate，并提供 CFW 诊断、一键修复与 fix.txt 导出。
+一个纯 libnx C++ 编写的 Nintendo Switch 自制插件管家：管理已安装插件/覆盖菜单/工具与系统模块，在线检查与安装推荐插件，重启引导到 hekate，提供 CFW 诊断、一键修复与 fix.txt 导出，还内置局域网 MCP 服务器让 AI 客户端直接读写 SD 卡。
 
 - 更新地址 / Releases：<https://github.com/niufox/SwitchPluginManager/releases>
 - 当前版本：**v3.2.0**（MIT License）
@@ -32,9 +32,15 @@
   mirrors=1
   direct_first=1
   custom_mirrors=
+  # 内置 MCP 服务器（MCP 页按 A 启动）
+  mcp_port=8765
+  mcp_token=
+  mcp_ro=0
+  mcp_allow_reboot=0
   ```
   - `mirrors=0` 关闭镜像只用直连；`direct_first=1` 直连排最前，`0` 镜像优先。
   - `custom_mirrors=` 填自定义前缀（逗号/分号分隔，如 `https://gh-proxy.com/`），自定义项始终优先。
+  - `mcp_port` 监听端口（默认 8765）；`mcp_token` 访问令牌（留空=免鉴权，仅限可信内网）；`mcp_ro=1` 默认只读；`mcp_allow_reboot=1` 额外暴露 `reboot_to_hekate`（默认关闭）。
 - 关于页显示网络配置、可用镜像列表与配置路径；三语文案同步。
 
 **2026-12-20 本机 curl 实测结果（测试资产 177,416 字节，sha256 前缀 `089ecb8c`）：**
@@ -92,6 +98,47 @@
 - 诊断页新增「插件固件适配」检查；关于页显示当前固件与适配摘要（哪些适配/注意/不适配）。
 - 完整 13 条表、依据 URL、核对日期（2026-12-20）与数据差异备注见 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)。
 
+### 7. 内置 MCP 服务器（局域网 SD 卡读写）
+侧栏新增第 5 个页签 **MCP**（关于挪到第 6 位），点一下 `A` 即可在 Switch 上启动一个轻量的 **Streamable HTTP MCP 服务器**（C++ / libnx socket，无第三方依赖），让 Claude Code、Codex、WorkBuddy 等支持 MCP 的 AI 客户端直接读写 SD 卡。
+
+- **端点**：`POST http://<Switch 局域网 IP>:8765/mcp`（JSON-RPC 2.0；`initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call`）；响应 `Content-Type: application/json`，`Accept` 只接受 `text/event-stream` 时返回单条 SSE 事件（`event: message\ndata: {...}`）；带 `Mcp-Session-Id` 响应头；`GET /mcp` 返回 405；`GET /` 是浏览器可访问的状态页（服务名、版本、工具列表、只读/重启开关状态）。
+- **MCP 页**：显示运行中/已停止、本机局域网 `IP:端口`、可直接贴进客户端的 URL（设置令牌时另给出 `?key=` 形式）、访问令牌、只读/读写模式、累计请求数、最近 5 条工具调用日志（时间 / OK·ERR / 工具名 / 耗时 ms / 结果摘要）。`A` 启动/停止，`X` 切换只读/读写，`Y` 切换语言，`B`/`+` 不变；退出应用（`+` 或 applet 关闭）时自动停止服务并回收线程。服务在后台线程 accept（可中断的 200ms select 轮询），不阻塞 60fps UI。
+- **鉴权**：`config.ini` 的 `mcp_token` 非空时要求 `Authorization: Bearer <token>` 或 URL `?key=<token>`，否则 `401`；默认留空 = 免鉴权（仅限可信内网）；非本机/本 IP 的 `Origin` 头返回 `403`。
+- **工具清单**（全部返回 `content=[{type:"text", text:"..."}]`，错误 `isError:true` 并附中英文说明；路径一律相对 SD 根 `sdmc:`，拒绝 `..` 与其它设备前缀）：
+
+| 工具 | 级别 | 说明 |
+| --- | --- | --- |
+| `switch_info` | L0 只读 | 机型、固件、Atmosphère 线索（package3 / hekate 配置 / emuMMC 检测）、SD 总量与剩余 |
+| `sd_list_dir(path, include_hidden?, max_entries?)` | L0 只读 | 列目录：名称、类型、大小、mtime（`*.keys` 与 emuMMC 不列出；点文件默认隐藏） |
+| `sd_stat(path)` | L0 只读 | exists / type / size / mtime |
+| `sd_read_file(path, offset?, max_bytes?)` | L0 只读 | 文本按 UTF-8 返回，二进制按 base64；默认 64 KB、上限 256 KB（二进制 64 KB），并标注 `truncated` |
+| `sd_search(path, pattern, max_depth?, max_results?)` | L0 只读 | 按文件名通配（`*` `?`）递归搜索，深度默认 4（≤8）、条数默认 100（≤500） |
+| `diag_summary` | L0 只读 | 当前 12 项诊断快照（级别、详情、建议、可否修复） |
+| `export_fix_txt(save_to_sd?)` | L0 只读 | 返回完整 fix.txt 文本；`save_to_sd=true` 时写 `sdmc:/fix.txt`（只读模式拒绝） |
+| `sd_write_file(path, content, mode=overwrite\|append\|create)` | L1 写 | 目标已存在先备份到 `switch/PluginManager/backup/mcp/<时间戳>/<原路径>`（`atmosphere/`、`bootloader/`、`switch/PluginManager/config.ini` 等关键路径再存一份 `_b`）；先写 `.pmtmp` 再 rename；`content` 上限 512 KB，分块写入 |
+| `sd_mkdir(path)` | L1 写 | 递归创建目录 |
+| `sd_move(src, dst)` / `sd_rename(src, dst)` | L2 写 | 移动/重命名，目标已存在先备份 |
+| `sd_delete(path)` | L2 写 | **不物理删除**：移到 `switch/PluginManager/trash/<时间戳>/<原路径>` 并返回去处 |
+| `sd_restore(trash_path, dest?)` | L2 写 | 从回收站恢复到原位置（或 `dest`），目标已存在先备份 |
+| `sd_unzip(zip_path, dest_dir)` | L2 写 | 解压 zip 到目录，路径穿越条目被拒绝，覆盖的旧文件备份到 `backup/mcp/unzip` |
+| `reboot_to_hekate`（可选） | L3 | 仅 `mcp_allow_reboot=1` 且非只读时暴露：复用「引导准备 + 重启到 hekate(U 盘)」流程；默认不暴露 |
+
+- **安全边界**：永远拒绝读取 `*.keys`（prod.keys / title.keys / dev.keys）；永远拒绝任何对 `/emuMMC/**` 的访问；禁止写入/删除/移入 `/Nintendo/**`；只读模式下所有写入类工具返回「服务处于只读模式」；`sd_delete` 只进回收站可恢复。
+- **真机使用步骤**：① Switch 与电脑连同一个 Wi‑Fi；② 在 hbmenu 打开 Plugin Manager（确保联网一次以读取局域网 IP）；③ 进入 **MCP** 页按 `A`，页面显示 `运行中` 与 `http://192.168.x.x:8765/mcp`；④ 在支持 MCP 的客户端里添加服务器（类型 **Streamable HTTP**）：
+  - Claude Code：`claude mcp add --transport http switch-mcp http://192.168.x.x:8765/mcp`（设了令牌则追加 `--header "Authorization: Bearer <token>"`）
+  - Codex：`~/.codex/config.toml`
+    ```toml
+    [mcp_servers.switch]
+    url = "http://192.168.x.x:8765/mcp"
+    ```
+  - WorkBuddy / Cursor：`~/.workbuddy/mcp.json` 或 `~/.cursor/mcp.json`
+    ```json
+    { "mcpServers": { "switch": { "url": "http://192.168.x.x:8765/mcp" } } }
+    ```
+  - 也可以直接浏览器打开 `http://192.168.x.x:8765/` 看状态页；用 `curl -X POST http://<ip>:8765/mcp -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'` 自测。
+  - 客户端在云端、连不到内网 `192.168.x.x` 时（如 Claude Desktop 云连接器）无法直连，需要本机可访问 Switch 的客户端或端口转发。
+- **SD 卡上 MCP 的测试**：宿主侧 `tools/mcp_test.cpp` 覆盖 JSON-RPC 分发、读写/追加/删除进回收站、路径穿越拒绝、只读拦截、token 鉴权，并对真实 socket 层做 `POST /mcp` 冒烟（CI 每一步都会跑）。
+
 ## 截图
 
 ### 中文
@@ -100,6 +147,8 @@
 | ![](docs/screenshots/zh/03-recommend-compat.png) | ![](docs/screenshots/zh/04-detail-compat.png) | ![](docs/screenshots/zh/07-compat-confirm.png) |
 | 下载完成确认框 | fix.txt 导出引导 | 关于页（固件与适配摘要） |
 | ![](docs/screenshots/zh/06-job-dialog.png) | ![](docs/screenshots/zh/08-fix-ums.png) | ![](docs/screenshots/zh/11-about.png) |
+| MCP 已停止 | MCP 运行中（URL + 调用日志） | MCP 只读模式（带令牌） |
+| ![](docs/screenshots/zh/12-mcp-stopped.png) | ![](docs/screenshots/zh/13-mcp-running.png) | ![](docs/screenshots/zh/14-mcp-readonly.png) |
 
 更多截图见 [`docs/screenshots/zh/`](docs/screenshots/zh/)，英文 [`docs/screenshots/en/`](docs/screenshots/en/)，俄文 [`docs/screenshots/ru/`](docs/screenshots/ru/)。
 
@@ -118,6 +167,7 @@
 | 详情 | `A` 安装/下载（已安装系统模块为启用/停用）；`B` 返回；推荐详情 `X` 清理缓存；诊断详情 `X` 一键修复；崩溃详情 `A` 查看 |
 | 后台任务完成弹框 | `A` 立即安装；`B` 稍后（保留缓存） |
 | 修复 / 引导弹框 | `A` 确认（重启到 hekate）；`B` 取消/关闭；不适配确认框 `←/→` 切换、默认取消 |
+| MCP | `A` 启动/停止服务；`X` 切换只读/读写；`Y` 切换语言；`+` 退出（同时停止服务） |
 
 触摸屏同样可用：点侧栏切页、点列表项看详情、点底部键位等同按键、点弹框按钮。
 
@@ -150,6 +200,7 @@ make -j$(nproc)
 
 ```bash
 g++ -std=c++17 -Wall -Wextra -Isource tools/net_test.cpp source/ghjson.cpp -o /tmp/net_test && /tmp/net_test
+g++ -std=c++17 -Wall -Wextra -Isource tools/mcp_test.cpp source/mcp.cpp source/unzip.cpp -lz -lpthread -o /tmp/mcp_test && /tmp/mcp_test
 ```
 
 推送 `main` 后 GitHub Actions（`.github/workflows/build.yml`）会自动运行宿主测试、编译并上传 `PluginManager-nro` 构建产物。
@@ -164,9 +215,11 @@ g++ -std=c++17 -Wall -Wextra -Isource tools/net_test.cpp source/ghjson.cpp -o /t
 - `source/compat.cpp` / `compat.h`：13 条插件×固件适配数据与版本比较
 - `source/strings.cpp` / `strings.h`：中/英/俄三语文案与数据库（13 个推荐插件）
 - `source/unzip.cpp`：ZIP 解压（支持选择性解压与旧文件备份）
+- `source/mcp.cpp` / `mcp.h`：内置 Streamable HTTP MCP 服务器（后台 socket 线程、JSON-RPC、SD 读写工具、回收站/备份/只读/令牌）
+- `tools/mcp_test.cpp`：MCP 宿主单测与真实 socket 冒烟
 - `docs/COMPATIBILITY.md`：适配表依据、核对日期与备注
 - `docs/REVIEW-3.1.md`、`docs/reviews/`：3.1.0 阶段评审记录
-- `preview/`：17 张 3.2.0 预览图（与 `docs/screenshots/` 同源）
+- `preview/`：25 张 3.2.0 预览图（含 MCP 停止/运行/只读三语，与 `docs/screenshots/` 同源）
 
 ## 致谢
 

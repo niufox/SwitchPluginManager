@@ -24,6 +24,7 @@
 #include "net.h"
 #include "unzip.h"
 #include "compat.h"
+#include "mcp.h"
 
 #if __has_include(<switch/display/framebuffer.h>)
 #include <switch/display/framebuffer.h>
@@ -76,6 +77,7 @@ enum {
     HOT_JOB_YES, HOT_JOB_NO, HOT_CLEAN_CACHE,
     HOT_DIAG_FIX, HOT_EXPORT_FIX, HOT_UMS_YES, HOT_UMS_NO,
     HOT_COMPAT_YES, HOT_COMPAT_NO,
+    HOT_MCP_TOGGLE, HOT_MCP_RO,
 };
 struct Hot { int x, y, w, h, act, arg; };
 static std::vector<Hot> g_hots;
@@ -2065,21 +2067,21 @@ static void drawHeader()
 
 static void drawSidebar()
 {
-    const int ids[5] = { S_T_INST, S_T_REC, S_T_BOOT, S_T_DIAG, S_T_ABOUT };
-    const char* icons[5] = { "1", "2", "3", "4", "i" };
-    int y0 = HEAD_H + 14;
+    const int ids[6] = { S_T_INST, S_T_REC, S_T_BOOT, S_T_DIAG, S_T_MCP, S_T_ABOUT };
+    const char* icons[6] = { "1", "2", "3", "4", "5", "i" };
+    int y0 = HEAD_H + 10;
     fillRect(SIDE_W - 1, HEAD_H, 1, SCR_H - HEAD_H - FOOT_H, C_LINE);
 
-    for (int i = 0; i < 5; i++) {
-        int y = y0 + i * 84;
+    for (int i = 0; i < 6; i++) {
+        int y = y0 + i * 72;
         bool act = (g_tab == i);
         if (act) {
-            roundRect(16, y, SIDE_W - 32, 70, 16, C_PANEL2);
-            roundRectOutline(16, y, SIDE_W - 32, 70, 16, C_LINE, 1);
-            roundRect(22, y + 16, 4, 38, 2, C_ACCENT);
+            roundRect(16, y, SIDE_W - 32, 60, 14, C_PANEL2);
+            roundRectOutline(16, y, SIDE_W - 32, 60, 14, C_LINE, 1);
+            roundRect(22, y + 12, 4, 36, 2, C_ACCENT);
         }
-        drawBadge(40, y + 15, 40, icons[i], act ? C_ACCENT : C_PANEL2);
-        drawT(94, y + 18, L(ids[i]), act ? C_HEAD : C_TEXT, act);
+        drawBadge(40, y + 11, 38, icons[i], act ? C_ACCENT : C_PANEL2);
+        drawT(94, y + 13, L(ids[i]), act ? C_HEAD : C_TEXT, act);
 
         if (i == 0 || i == 1 || i == 3) {
             int n = (i == 0) ? (int)g_inst.size() : (i == 1) ? (int)g_rec.size() : (int)g_diag.size();
@@ -2088,16 +2090,103 @@ static void drawSidebar()
             int bw = pillWidth(cb);
             int bx = SIDE_W - 40 - bw;
             if (94 + textW(L(ids[i])) + 10 <= bx) {
-                roundRect(bx, y + 17, bw, 36, 18, act ? C_PANEL3 : C_PANEL);
-                drawT(bx + 12, y + 20, cb, act ? C_HEAD : C_DIM);
+                roundRect(bx, y + 12, bw, 36, 18, act ? C_PANEL3 : C_PANEL);
+                drawT(bx + 12, y + 15, cb, act ? C_HEAD : C_DIM);
             }
         }
-        addHot(16, y, SIDE_W - 32, 70, HOT_TAB, i);
+        addHot(16, y, SIDE_W - 32, 60, HOT_TAB, i);
     }
 
     int by = SCR_H - FOOT_H - 96;
     drawT(28, by, L(S_DBDATE), C_DIM);
     drawT(28, by + 32, DB_DATE, C_TEXT);
+}
+
+// ------------------------------------------------------------------ MCP 页（3.2 内置局域网 MCP 服务）
+static void listArea(int& x, int& y, int& w, int& h);
+static void handleHot(const Hot& h);
+static void drawMcpPage()
+{
+    int x, y, w, h;
+    listArea(x, y, w, h);
+    roundRect(x, y, w, h, 18, C_PANEL);
+    roundRectOutline(x, y, w, h, 18, C_LINE, 1);
+    roundRect(x + 24, y + 1, w - 48, 4, 2, C_ACCENT);
+
+    McpStatus st;
+    mcpGetStatus(&st);
+
+    int ix = x + 30, iw = w - 60;
+    int cy = y + 16;
+    drawT(ix, cy, "MCP", C_HEAD, true);
+    {
+        const char* sp = st.running ? L(S_MCP_RUNNING) : L(S_MCP_STOPPED);
+        int pw = pillWidth(sp);
+        int px = ix + textW("MCP") + 16;
+        drawPill(px, cy - 3, sp, st.running ? C_OK : C_DIM);
+        if (st.running) {
+            std::string ep = "POST /mcp  ·  " + st.ip + ":" + std::to_string(st.port);
+            drawFit(px + pw + 14, cy + 1, iw - (px - ix) - pw - 14, ep, C_DIM);
+        }
+    }
+    cy += 42;
+
+    // MCP 地址（可直接贴进客户端的 URL）
+    drawT(ix, cy, L(S_MCP_URL), C_DIM);
+    drawT(ix + textW(L(S_MCP_URL)) + 16, cy, st.url, st.running ? C_ACCENT : C_DIM, true);
+    cy += 40;
+
+    // 用法说明（在 Claude / Codex / WorkBuddy 里添加 Streamable HTTP 服务器）
+    cy = drawWrapped(ix, cy, iw, L(S_MCP_USAGE), C_DIM) + 6;
+
+    std::string tok = st.token.empty() ? std::string(L(S_MCP_TOKEN_NONE)) : st.token;
+    drawFit(ix, cy, iw, std::string(L(S_MCP_TOKEN)) + ": " + tok, C_TEXT);
+    cy += 30;
+
+    std::string mode = st.readOnly ? L(S_MCP_RO) : L(S_MCP_RW);
+    std::string ml = std::string(L(S_MCP_MODE)) + ": " + mode + "     " + L(S_MCP_REQUESTS) + ": " + std::to_string(st.requests);
+    if (st.allowReboot) ml += "     reboot_to_hekate: on";
+    drawFit(ix, cy, iw, ml, st.readOnly ? C_ACCENT : C_TEXT);
+    cy += 30;
+
+    if (!st.lastError.empty()) {
+        drawFit(ix, cy, iw, std::string(L(S_MCP_FAILED)) + ": " + st.lastError, C_DANGER);
+        cy += 30;
+    }
+
+    int by = y + h - 76;
+    drawT(ix, cy, L(S_MCP_LOG), C_ACCENT, true);
+    cy += 32;
+    if (st.log.empty()) {
+        if (cy < by - 8) drawFit(ix, cy, iw, L(S_MCP_LOG_EMPTY), C_DIM);
+    } else {
+        int n = (int)st.log.size();
+        for (int i = n - 1; i >= 0 && cy + 26 <= by; i--) {
+            const McpLogEntry& e = st.log[i];
+            std::string ln = e.time + "  " + (e.ok ? "OK" : "ERR") + "  " + e.tool + "  " + std::to_string(e.ms) + "ms  " + e.summary;
+            drawFit(ix, cy, iw, ln, e.ok ? C_TEXT : C_DANGER);
+            cy += 28;
+        }
+    }
+
+    int bh = 54, bw = 360, gap = 24;
+    int bx1 = ix, bx2 = ix + bw + gap;
+    const char* aT = st.running ? L(S_MCP_STOP) : L(S_MCP_START);
+    roundRect(bx1, by, bw, bh, 16, st.running ? C_PANEL2 : C_ACCENT);
+    roundRectOutline(bx1, by, bw, bh, 16, st.running ? C_DANGER : C_ACCENT, 1);
+    int ka = textW("A") + 18;
+    roundRect(bx1 + 12, by + 9, ka, 36, 10, st.running ? C_PANEL3 : C_ACCENT_D);
+    drawT(bx1 + 12 + 9, by + 13, "A", C_HEAD, true);
+    drawFit(bx1 + 12 + ka + 12, by + 13, bw - ka - 36, aT, C_HEAD, true);
+    addHot(bx1, by, bw, bh, HOT_MCP_TOGGLE, 0);
+
+    roundRect(bx2, by, bw, bh, 16, C_PANEL2);
+    roundRectOutline(bx2, by, bw, bh, 16, C_LINE, 1);
+    int kx = textW("X") + 18;
+    roundRect(bx2 + 12, by + 9, kx, 36, 10, C_PANEL3);
+    drawT(bx2 + 12 + 9, by + 13, "X", C_ACCENT, true);
+    drawFit(bx2 + 12 + kx + 12, by + 13, bw - kx - 36, L(S_MCP_RO_TOGGLE), C_TEXT, true);
+    addHot(bx2, by, bw, bh, HOT_MCP_RO, 0);
 }
 
 static void drawFooter()
@@ -2178,7 +2267,8 @@ static void drawFooter()
     const char* leftHint = L(S_HINT_MAIN);
     if (g_tab == 2) leftHint = L(S_HINT_BOOT);
     else if (g_tab == 3) leftHint = L(S_HINT_DIAG);
-    else if (g_tab == 4) leftHint = L(S_HINT_ABOUT);
+    else if (g_tab == 4) leftHint = L(S_MCP_HINT);
+    else if (g_tab == 5) leftHint = L(S_HINT_ABOUT);
     drawT(28, y + 14, leftHint, C_DIM);
 
     const char* ex = (g_lang == LNG_ZH) ? "退出" : (g_lang == LNG_EN) ? "exit" : "выход";
@@ -2786,6 +2876,8 @@ static void drawAbout()
         drawFit(innerX, cy, innerW, l, badNames.empty() ? C_WARN : C_DANGER);
         cy += 27;
     }
+    drawFit(innerX, cy, innerW, L(S_ABOUT_MCP), C_TEXT);
+    cy += 27;
     if (!g_appUpdateVer.empty()) {
         std::string up = std::string(L(S_APP_UPDATE)) + " v" + g_appUpdateVer + ": " + g_appUpdateUrl;
         drawFit(innerX, cy, innerW, up, C_WARN, true);
@@ -3366,7 +3458,8 @@ static void renderFrame()
     else if (g_tab == 1) drawRecommend();
     else if (g_tab == 2) drawBootPage();
     else if (g_tab == 3) drawDiag();
-    else drawAbout();
+    else if (g_tab == 4) drawMcpPage();
+    else if (g_tab == 5) drawAbout();
 
     if (g_detailKind) drawDetail();
     if (g_confirmReboot) drawConfirm();
@@ -3459,6 +3552,22 @@ static std::string relFromRoot(const std::string& p)
         return r;
     }
     return p;
+}
+
+static std::string buildDiagText()
+{
+    std::string o = "PluginManager diagnostics (" + std::to_string((int)g_diag.size()) + " items), firmware " + g_fw + ":\n";
+    for (size_t i = 0; i < g_diag.size(); i++) {
+        const Diag& d = g_diag[i];
+        const char* lv = (d.level == 0) ? "OK" : (d.level == 1) ? "WARN" : (d.level == 2) ? "ERROR" : "INFO";
+        o += std::string("[") + lv + "] " + L(d.title);
+        if (!d.detail.empty()) o += ": " + d.detail;
+        o += "\n";
+        if (!d.extra.empty()) o += "    " + d.extra + "\n";
+        if (d.advice >= 0) o += std::string("    advice: ") + L(d.advice) + "\n";
+        if (d.fix != FIX_NONE) o += std::string("    fixable: yes - ") + fixHintText(d.fix) + "\n";
+    }
+    return o;
 }
 
 static std::string fixTxtContent()
@@ -3698,6 +3807,8 @@ static void activate()
         if (!g_diagDone) return;
         if (g_diag.empty()) { toast(L(S_EMPTY)); return; }
         openDiagDetail(g_sel[3]);
+    } else if (g_tab == 4) {
+        handleHot(Hot{0, 0, 0, 0, HOT_MCP_TOGGLE, 0});
     }
 }
 
@@ -3705,7 +3816,24 @@ static void handleHot(const Hot& h)
 {
     switch (h.act) {
     case HOT_TAB:
-        if (h.arg >= 0 && h.arg < 5) g_tab = h.arg;
+        if (h.arg >= 0 && h.arg < 6) g_tab = h.arg;
+        break;
+    case HOT_MCP_TOGGLE: {
+        if (mcpIsRunning()) {
+            mcpStop();
+            toast(L(S_MCP_STOPPED_TOAST));
+        } else {
+            mcpReloadConfig();
+            mcpStart();
+            McpStatus st; mcpGetStatus(&st);
+            if (st.running) toast(std::string(L(S_MCP_STARTED)) + "  " + st.url);
+            else toast(std::string(L(S_MCP_FAILED)) + ": " + st.lastError);
+        }
+        break;
+    }
+    case HOT_MCP_RO:
+        mcpToggleReadOnly();
+        { McpStatus st; mcpGetStatus(&st); toast(st.readOnly ? L(S_MCP_RO_ON) : L(S_MCP_RO_OFF)); }
         break;
     case HOT_LANG:
         g_lang = (g_lang + 1) % LNG_COUNT;
@@ -3874,6 +4002,8 @@ int main(int argc, char** argv)
 
     netSetRoot(ROOT);
     netReloadConfig();
+    mcpSetRoot(ROOT);
+    mcpSetSystem("23.6.0", "Nintendo Switch (generic)");
 
     scanCard();
 
@@ -3886,6 +4016,18 @@ int main(int argc, char** argv)
         u64 held = padGetButtons(&pad);
 
         pollJob();
+
+        if (mcpTakeRebootRequest()) {
+            doRebootConfirmed();
+        }
+        {
+            static int mcpTick = 0;
+            if (mcpIsRunning() && (mcpTick++ % 45) == 0) {
+                if (!g_diagDone) runDiag();
+                mcpSetSystem(g_fw, "Nintendo Switch (generic)");
+                mcpUpdateSnapshot(buildDiagText(), fixTxtContent());
+            }
+        }
 
         if (g_quit) break;
 
@@ -3972,8 +4114,8 @@ int main(int argc, char** argv)
                 else g_lang = (g_lang + 1) % LNG_COUNT;
             }
 
-            if (dn & (HidNpadButton_Right | HidNpadButton_R)) { g_tab = (g_tab + 1) % 5; holdDir = 0; }
-            if (dn & (HidNpadButton_Left | HidNpadButton_L)) { g_tab = (g_tab + 4) % 5; holdDir = 0; }
+            if (dn & (HidNpadButton_Right | HidNpadButton_R)) { g_tab = (g_tab + 1) % 6; holdDir = 0; }
+            if (dn & (HidNpadButton_Left | HidNpadButton_L)) { g_tab = (g_tab + 5) % 6; holdDir = 0; }
 
             if (dn & (HidNpadButton_Up | HidNpadButton_StickLUp)) { moveSel(-1); holdDir = -1; holdCnt = 0; }
             if (dn & (HidNpadButton_Down | HidNpadButton_StickLDown)) { moveSel(1); holdDir = 1; holdCnt = 0; }
@@ -3982,6 +4124,7 @@ int main(int argc, char** argv)
             if (dn & HidNpadButton_X) {
                 if (g_tab == 2) preparePayloadOnly();
                 else if (g_tab == 3) { g_diagDone = false; runDiag(); toast(L(S_DONE)); }
+                else if (g_tab == 4) handleHot(Hot{0, 0, 0, 0, HOT_MCP_RO, 0});
                 else if (g_tab == 0 || g_tab == 1) checkUpdates();
             }
         }
@@ -4012,6 +4155,7 @@ int main(int argc, char** argv)
         svcSleepThread(16666666L);
     }
 
+    mcpStop();            // 退出应用时停止 MCP 服务并回收线程
     cancelJobAndJoin();   // 退出前安全取消后台下载并回收线程，避免退出卡死
     netExit();
     framebufferClose(&g_fb);
