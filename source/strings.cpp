@@ -610,9 +610,48 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
     /* S_SELFUPD_FAIL */ { "自动更新失败", "Self-update failed", "Ошибка самообновления" },
     /* S_APP_UP_TO_DATE */ { "已是最新版本", "Already up to date", "Установлена последняя версия" },
 
+    /* S_RATE_LIMIT */ { "GitHub API 触发限流，本轮已暂停刷新", "GitHub API rate limited; refresh paused", "Лимит GitHub API: обновление приостановлено" },
+    /* S_RATE_LIMIT_HINT */ { "可在 config.ini 填 github_token，或稍后自动重试", "Set github_token in config.ini or retry later", "Укажите github_token в config.ini или повторите позже" },
+    /* S_FILTER */ { "筛选", "filter", "фильтр" },
+    /* S_FILTER_ALL */ { "全部", "all", "все" },
+    /* S_FILTER_OK */ { "仅适配", "compatible", "совместимые" },
+    /* S_FILTER_INST */ { "已安装", "installed", "установленные" },
+    /* S_FILTER_UPD */ { "可更新", "updatable", "есть обновление" },
+    /* S_FILTER_NOTINST */ { "未安装", "not installed", "не установлены" },
+    /* S_SEARCH */ { "搜索", "search", "поиск" },
+    /* S_SEARCH_HINT */ { "输入关键词（名称/简介）", "Keyword (name/description)", "Ключевое слово (имя/описание)" },
+    /* S_SEARCH_CLEAR */ { "清除搜索", "clear search", "сбросить поиск" },
+    /* S_NO_RESULT */ { "没有符合筛选条件的插件", "No plugins match the filter", "Нет плагинов по фильтру" },
+    /* S_PRESET_TITLE */ { "一键套餐", "Presets", "Наборы" },
+    /* S_PRESET_HINT */ { "↑/↓ 选择   A 把未安装项加入等待池   B 关闭", "↑/↓ select   A queue missing items   B close", "↑/↓ выбор   A добавить недостающие   B закрыть" },
+    /* S_PRESET_START */ { "正在加入等待池", "Adding to wait list", "Добавление в очередь" },
+    /* S_PRESET_ADDED */ { "已加入等待池", "queued", "в очереди" },
+    /* S_PRESET_NONE */ { "该套餐的插件都已安装", "All plugins in this preset are installed", "Все плагины набора установлены" },
+    /* S_PRESET_CLOSE */ { "关闭", "close", "закрыть" },
+    /* S_PRESET_DEPS */ { "依赖", "requires", "требует" },
+    /* S_PRESET_STAT */ { "待装 %d · 共 %d", "to install %d · of %d", "к установке %d · всего %d" },
+    /* S_CAP_CLEANED */ { "回收站/备份超过上限，已清理最旧文件", "Trash/backup over cap, oldest files removed", "Корзина/бэкапы превысили лимит, старые файлы удалены" },
+    /* S_CAP_LINE */ { "回收站+备份上限", "Trash+backup cap", "Лимит корзины и бэкапов" },
+    /* S_FWCHK_TITLE */ { "固件变化体检", "Firmware change checkup", "Проверка после смены прошивки" },
+    /* S_FWCHK_EMPTY */ { "已安装插件都适配当前固件", "All installed plugins fit this firmware", "Все установленные плагины совместимы" },
+    /* S_FWCHK_HEAD */ { "固件已更新，以下已安装插件需要关注：", "Firmware changed. Installed plugins needing attention:", "Прошивка изменилась. Плагины, требующие внимания:" },
+    /* S_FWCHK_OK */ { "知道了", "Got it", "Понятно" },
+    /* S_UPD_ALL */ { "全部更新", "update all", "обновить все" },
+    /* S_UPD_ALL_NONE */ { "已安装插件都是最新版本", "All installed plugins are up to date", "Все установленные плагины обновлены" },
+    /* S_UPD_ALL_QUEUED */ { "可更新项已加入等待池", "Updatable plugins queued", "Обновления добавлены в очередь" },
+    /* S_MCP_AUTH_NOTE */ { "首次运行已自动生成访问令牌（config.ini 的 mcp_token）；清空该值才会免鉴权",
+                    "A random access token is generated on first run (mcp_token in config.ini); clear it to disable auth",
+                    "При первом запуске создан токен доступа (mcp_token в config.ini); очистите его, чтобы отключить проверку" },
+    /* S_HINT_REC */ { "L/R 标签  ↑/↓ 选择  A 详情  X 检查更新  Y 筛选  ZR 搜索  ZL 套餐",
+                       "L/R tabs  ↑/↓ move  A open  X check  Y filter  ZR search  ZL presets",
+                       "L/R вкладки  ↑/↓  A открыть  X проверка  Y фильтр  ZR поиск  ZL наборы" },
+    /* S_HINT_INST */ { "L/R 标签  ↑/↓ 选择  A 详情  X 检查更新  Y 全部更新  - 等待池  + 退出",
+                        "L/R tabs  ↑/↓ move  A open  X check  Y update all  - wait list  + exit",
+                        "L/R вкладки  ↑/↓  A открыть  X проверка  Y обновить все  - очередь  + выход" },
+
 };
 
 
-static_assert((int)S_COUNT == 215, "SZ enum count changed: update strings.cpp");
+static_assert((int)S_COUNT == 247, "SZ enum count changed: update strings.cpp");
 static_assert(sizeof(SZ) / sizeof(SZ[0]) == (size_t)S_COUNT, "SZ rows != S_COUNT");
 static_assert(sizeof(kDb) / sizeof(kDb[0]) == 28, "kDb count changed");

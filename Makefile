@@ -14,12 +14,16 @@ ROMFS       :=
 
 APP_TITLE   := Plugin Manager
 APP_AUTHOR  := niufox
-APP_VERSION := 3.4.0
+APP_VERSION := 3.5.0
 ICON        := icon.jpg
 
 ARCH    := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
-CFLAGS  := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES) -D__SWITCH__
+# 3.5 可复现构建：抹掉绝对路径（不同机器/目录产出同一 ELF），配合 CI 的 SOURCE_DATE_EPOCH
+REPRO_FLAGS := -ffile-prefix-map=$(CURDIR)=. -fdebug-prefix-map=$(CURDIR)=. \
+               -ffile-prefix-map=/opt/devkitpro=devkitpro -fdebug-prefix-map=/opt/devkitpro=devkitpro
+
+CFLAGS  := -g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES) -D__SWITCH__ $(REPRO_FLAGS)
 CXXFLAGS:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++17
 ASFLAGS := -g $(ARCH)
 LDFLAGS  = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)

@@ -9,11 +9,22 @@
 A Nintendo Switch homebrew plugin manager written in pure libnx C++: manage installed plugins / overlays / tools and sysmodules, check and install recommended plugins online, reboot into hekate, and run CFW diagnostics with one-key fixes and fix.txt export, plus a built-in LAN MCP server that lets AI clients read and write the SD card.
 
 - Releases / updates: <https://github.com/niufox/SwitchPluginManager/releases>
-- Current version: **v3.4.0** (MIT License)
+- Current version: **v3.5.0** (MIT License)
 
 ![Installed](docs/screenshots/en/01-installed.png)
 ![Job dialog](docs/screenshots/en/05-job-dialog.png)
 ![Diagnostics](docs/screenshots/en/07-diag.png)
+
+## What's new in v3.5.0
+
+- **GitHub API rate-limit protection**: version checks use ETag conditional requests (304 costs no quota), auto refresh is now every 6 hours; on 403/429 the run trips a circuit breaker and backs off (retry after 1 h, failure backoff 5 → 15 min). New optional `github_token=` in `config.ini`, sent as `Authorization: Bearer` only on direct GitHub requests (never to mirrors).
+- **Recommend tab filter + search**: `Y` cycles filters (All / Compatible / Installed / Updatable / Not installed), `ZR` opens the system keyboard to search name, description, TID/filename or repo; the top bar shows `hits/28`.
+- **One-click presets + dependencies**: `ZL` opens 4 presets (Starter kit / Power-user bundle / Files & tools / Streaming & LAN). Hard dependencies (e.g. `Ultrahand/ReverseNX-RT → nx-ovlloader`, `ReverseNX-RT → SaltyNX`) are expanded, de-duplicated and already-installed items skipped, then queued; installing an overlay item solo also queues its dependencies.
+- **MCP secure by default**: first run generates a 24-char random token and writes it back to `mcp_token` in `config.ini`; the MCP tab shows an auth hint. Clearing the value is the only way to disable auth (trusted LAN only).
+- **Firmware-upgrade checkup + update all**: on startup the app compares the firmware version with the previous run; after an upgrade it lists installed plugins needing attention (unsupported / note / unverified). On the Installed tab, `Y` queues every updatable plugin at once.
+- **Storage cap**: `backup_cap_mb=1024` (default 1 GB) caps trash + backups combined; on startup the oldest entries are pruned first when over the cap.
+- **Engineering**: pure logic (version compare, filter/search, rate-limit policy, presets & deps) moved to `core.cpp` / `preset.cpp` with 94 host unit tests in CI; `-ffile-prefix-map` reproducible build; CI publishes `PluginManager.nro.sha256` and a GitHub build provenance attestation.
+- **Compatibility re-check**: all 11 "unverified" entries re-checked against README and latest releases (2026-12-21); upstream still declares no firmware range, so they remain "unverified" with the checked versions and dates recorded.
 
 ## What's new in v3.4.0
 
@@ -108,7 +119,7 @@ Built-in data for 28 plugins (`source/compat.cpp`). At runtime the app reads the
 - Detail shows `Supported firmware: declared range | current`, caveats and the source link with check date.
 - Install gate: pressing A on a non-“fit” plugin opens a confirm dialog with **Cancel selected by default**; explicitly unsupported plugins require manually choosing “Download anyway” as a second confirmation.
 - Diagnostics has a “Plugin firmware fit” check; About shows current firmware plus a fit/note/unsupported summary.
-- Full 28-row table, source URLs, check date (2026-12-20) and data discrepancy notes: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
+- Full 28-row table, source URLs, check date (2026-12-21) and data discrepancy notes: [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
 
 ### 7. Built-in MCP server (LAN SD-card read/write)
 The sidebar now has a 5th tab **MCP** (About moved to 6th). Press `A` to start a lightweight **Streamable HTTP MCP server** right on the Switch (C++ / libnx sockets, no third-party dependencies), so MCP-capable AI clients such as Claude Code, Codex and WorkBuddy can read and write the SD card directly.
@@ -177,8 +188,8 @@ More: [`docs/screenshots/en/`](docs/screenshots/en/), [`docs/screenshots/zh/`](d
 
 | Screen | Buttons |
 | --- | --- |
-| Global | `L/R` switch tabs; `+` exit; `Y` cycles language on About / Diagnostics list (on Diagnostics `Y` exports fix.txt) |
-| Installed / Recommend | `↑/↓` select; `A` open detail; `X` check updates |
+| Global | `L/R` switch tabs; `+` exit; `Y` cycles language on About / MCP / Boot (on Diagnostics `Y` exports fix.txt) |
+| Installed / Recommend | `↑/↓` select; `A` open detail; `X` check updates; Installed `Y` update all; Recommend `Y` filter, `ZR` search, `ZL` presets |
 | Detail | `A` install/download (enable/disable for installed sysmodules); `B` back; `X` clean cache in Recommend detail; `X` one-key fix in Diagnostics detail; `A` view crash report |
 | Job finished dialog | `A` install now; `B` later (cache kept) |
 | Fix / guide dialogs | `A` confirm (reboot to hekate); `B` cancel/close; firmware confirm dialog `←/→` to switch, cancel is default |

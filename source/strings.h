@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-#define PM_VERSION "3.4.0"
+#define PM_VERSION "3.5.0"
 
 enum { LNG_ZH = 0, LNG_EN = 1, LNG_RU = 2, LNG_COUNT = 3 };
 
@@ -98,6 +98,21 @@ enum {
 
     // 3.3 新增：在线实时版本检测 + 自更新
     S_UPD_AUTO, S_SELFUPD_AVAIL, S_SELFUPD_ACT, S_SELFUPD_DONE, S_SELFUPD_FAIL, S_APP_UP_TO_DATE,
+
+    // 3.5 新增：限流防护 / 推荐页筛选与搜索
+    S_RATE_LIMIT, S_RATE_LIMIT_HINT,
+    S_FILTER, S_FILTER_ALL, S_FILTER_OK, S_FILTER_INST, S_FILTER_UPD, S_FILTER_NOTINST,
+    S_SEARCH, S_SEARCH_HINT, S_SEARCH_CLEAR, S_NO_RESULT,
+    // 3.5 新增：一键套餐
+    S_PRESET_TITLE, S_PRESET_HINT, S_PRESET_START, S_PRESET_ADDED, S_PRESET_NONE, S_PRESET_CLOSE, S_PRESET_DEPS, S_PRESET_STAT,
+    // 3.5 新增：回收站/备份上限
+    S_CAP_CLEANED, S_CAP_LINE,
+    // 3.5 新增：固件变化体检 / 一键全部更新
+    S_FWCHK_TITLE, S_FWCHK_EMPTY, S_FWCHK_HEAD, S_FWCHK_OK,
+    S_UPD_ALL, S_UPD_ALL_NONE, S_UPD_ALL_QUEUED,
+    // 3.5 新增：MCP 默认令牌提示
+    S_MCP_AUTH_NOTE,
+    S_HINT_REC, S_HINT_INST,
     S_COUNT
 };
 

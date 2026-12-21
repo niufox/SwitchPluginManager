@@ -6,6 +6,8 @@
 #include <sys/stat.h>
 #include <cstring>
 #include <cstdio>
+#include <ctime>
+#include <stdint.h>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -15,7 +17,7 @@
 static bool g_inited = false;
 static bool g_ok     = false;
 
-static const char* kUA = "PluginManager-Switch/3.2";
+static const char* kUA = "PluginManager-Switch/3.5";
 
 // 2026-12-20 本机 curl 实测可用的公开镜像（详见 README「国内网络说明」）：
 //   gh-proxy.com / gh-proxy.org / gh.ddlc.top / ghproxy.net
@@ -43,6 +45,8 @@ static bool g_cfgLoaded = false;
 static bool g_mirrorsEnabled = true;
 static bool g_directFirst = true;
 static std::string g_root = "sdmc:";
+static std::string g_ghToken;        // 3.5：可选 GitHub token（只随直连请求发送）
+static bool g_rateLimited = false;   // 3.5：本次会话撞到 API 限流后熔断
 
 // 会话内记忆：直连失败过则降权
 static bool g_directBadDl = false;
@@ -96,7 +100,7 @@ static void mkdirP(const std::string& p)
 }
 
 static const char* kConfigTemplate =
-    "# PluginManager 3.2 network config\n"
+    "# PluginManager 3.5 network config\n"
     "# 手改本文件后重启应用生效；已有配置不会被覆盖。\n"
     "# mirrors: 1=开启镜像回退（默认） 0=仅直连\n"
     "mirrors=1\n"
@@ -105,15 +109,77 @@ static const char* kConfigTemplate =
     "# 自定义前缀镜像，逗号分隔；前缀后拼接原始 URL，例如：\n"
     "# custom_mirrors=https://gh-proxy.com/,https://gh-proxy.org/\n"
     "custom_mirrors=\n"
+    "# github_token: 可选 GitHub PAT。填写后 API 额度 60→5000 次/小时；只随 api.github.com 直连发送，不发给镜像\n"
+    "github_token=\n"
+    "# backup_cap_mb: 回收站(trash) + 备份(backup) 总容量上限，单位 MB；超出后自动清理最旧条目（默认 1024）\n"
+    "backup_cap_mb=1024\n"
     "# ---- 内置 MCP 服务器（MCP 页按 A 启动；退出应用即停止）----\n"
     "# mcp_port: 监听端口（默认 8765）\n"
     "mcp_port=8765\n"
-    "# mcp_token: 访问令牌，留空=免鉴权（仅限可信内网）；填写后需 Authorization: Bearer <token> 或 ?key=<token>\n"
+    "# mcp_token: 访问令牌。首次运行自动生成并写回本文件；留空=免鉴权（仅限可信内网）\n"
     "mcp_token=\n"
     "# mcp_ro: 1=只读（只允许 L0 读取工具） 0=读写（默认）\n"
     "mcp_ro=0\n"
     "# mcp_allow_reboot: 1=额外暴露 reboot_to_hekate 工具（默认 0 不暴露）\n"
     "mcp_allow_reboot=0\n";
+
+// 3.5：生成 24 位十六进制随机 token（xorshift64，足够作为局域网访问令牌）
+static std::string genToken()
+{
+    uint64_t x = (uint64_t)time(nullptr) ^ ((uint64_t)(uintptr_t)&g_ghToken << 13) ^ 0x9E3779B97F4A7C15ULL;
+    if (x == 0) x = 0xD1B54A32D192ED03ULL;
+    std::string out;
+    static const char* hex = "0123456789abcdef";
+    for (int i = 0; i < 24; i++) {
+        x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+        out += hex[(x >> 33) & 0xF];
+    }
+    return out;
+}
+
+// 3.5：把某 key=value 写回配置文件（不存在则追加，存在则替换该行）；不改动其它行
+static bool setConfigValue(const std::string& path, const std::string& key, const std::string& val)
+{
+    std::string content;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (f) {
+        char buf[2048];
+        size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+            if (content.size() + n > 65536) break;
+            content.append(buf, n);
+        }
+        fclose(f);
+    }
+    std::string out;
+    bool done = false;
+    size_t pos = 0;
+    while (pos <= content.size()) {
+        size_t nl = content.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? content.size() + 1 : nl + 1;
+        std::string t = trim(line);
+        size_t eq = t.find('=');
+        if (!done && !t.empty() && t[0] != '#' && eq != std::string::npos &&
+            lowerStr(trim(t.substr(0, eq))) == key) {
+            out += key + "=" + val + "\n";
+            done = true;
+        } else if (nl != std::string::npos) {
+            out += line + "\n";
+        } else if (!line.empty()) {
+            out += line + "\n";
+        }
+    }
+    if (!done) out += key + "=" + val + "\n";
+    std::string tmp = path + ".pmtmp";
+    FILE* o = fopen(tmp.c_str(), "wb");
+    if (!o) return false;
+    fwrite(out.data(), 1, out.size(), o);
+    bool ok = fflush(o) == 0 && fclose(o) == 0;
+    if (!ok) return false;
+    remove(path.c_str());
+    return rename(tmp.c_str(), path.c_str()) == 0;
+}
 
 static void addMirror(std::vector<MirrorDef>& list, const std::string& prefixIn, bool apiCap, const std::string& nameIn)
 {
@@ -137,10 +203,12 @@ static void loadConfigOnce()
     g_cfgLoaded = true;
     g_mirrorsEnabled = true;
     g_directFirst = true;
+    g_ghToken.clear();
     g_mirrors.clear();
 
     std::string dir = g_root + "/switch/PluginManager";
     std::string path = dir + "/config.ini";
+    bool mcpTokenSeen = false;
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) {
         // 首次运行：生成带注释的默认配置（不覆盖已有文件）
@@ -176,6 +244,8 @@ static void loadConfigOnce()
             std::string val = trim(line.substr(eq + 1));
             if (key == "mirrors") g_mirrorsEnabled = !(val == "0" || lowerStr(val) == "false" || lowerStr(val) == "off");
             else if (key == "direct_first") g_directFirst = !(val == "0" || lowerStr(val) == "false" || lowerStr(val) == "off");
+            else if (key == "github_token") g_ghToken = val;
+            else if (key == "mcp_token") mcpTokenSeen = true;
             else if (key == "custom_mirrors" || key == "mirror") {
                 size_t p = 0;
                 while (p <= val.size()) {
@@ -190,6 +260,15 @@ static void loadConfigOnce()
         }
         for (size_t i = 0; i < custom.size(); i++)
             addMirror(g_mirrors, custom[i], true, std::string());
+    }
+
+    // 3.5：MCP 默认安全——配置文件里没有 mcp_token 行（首次运行 / 从旧版升级）时自动生成并写回；
+    // 用户之后主动清空 mcp_token= 想免鉴权则保持为空，不再重复生成
+    if (!mcpTokenSeen) {
+        std::string tok = genToken();
+        if (setConfigValue(path, "mcp_token", tok)) {
+            // 写回成功：mcp.cpp 启动时读到的就是新令牌
+        }
     }
 
     for (size_t i = 0; i < sizeof(kDefaultMirrors) / sizeof(kDefaultMirrors[0]); i++)
@@ -222,6 +301,8 @@ void netGetStatus(NetStatus* out)
     loadConfigOnce();
     out->mirrorsEnabled = g_mirrorsEnabled;
     out->directFirst = g_directFirst;
+    out->hasToken = !g_ghToken.empty();
+    out->rateLimited = g_rateLimited;
     out->configPath = g_root + "/switch/PluginManager/config.ini";
     out->mirrorList.clear();
     for (size_t i = 0; i < g_mirrors.size(); i++) {
@@ -489,24 +570,55 @@ static size_t writeBodyCb(char* p, size_t sz, size_t n, void* ud)
     return len;
 }
 
+static size_t apiHdrCb(char* buf, size_t sz, size_t n, void* ud)
+{
+    std::string* etag = (std::string*)ud;
+    size_t len = sz * n;
+    std::string line(buf, len);
+    std::string low = lowerStr(line);
+    if (low.compare(0, 5, "etag:") == 0) {
+        std::string v = trim(line.substr(5));
+        // 去掉引号与 W/ 前缀，保留原样用于 If-None-Match
+        if (!v.empty()) *etag = v;
+    }
+    return len;
+}
+
 static bool httpGetOnce(const std::string& url, std::string* body,
-                        long* statusOut, std::string* err, const NetCallbacks* cb)
+                        long* statusOut, std::string* err, const NetCallbacks* cb,
+                        bool direct, const char* etagIn = nullptr, std::string* etagOut = nullptr)
 {
     body->clear();
     *statusOut = 0;
+    if (etagOut) etagOut->clear();
     if (isCancelled(cb)) { if (err) *err = "cancelled"; return false; }
     CURL* h = curl_easy_init();
     if (!h) { if (err) *err = "curl init failed"; return false; }
 
     struct curl_slist* hdrs = nullptr;
-    hdrs = curl_slist_append(hdrs, (std::string("User-Agent: ") + kUA).c_str());
+    std::string uaHdr = std::string("User-Agent: ") + kUA;
+    hdrs = curl_slist_append(hdrs, uaHdr.c_str());
     hdrs = curl_slist_append(hdrs, "Accept: application/vnd.github+json");
+    // 3.5：token 只随直连请求发送，绝不发给第三方镜像
+    std::string authHdr;
+    if (direct && !g_ghToken.empty()) {
+        authHdr = std::string("Authorization: Bearer ") + g_ghToken;
+        hdrs = curl_slist_append(hdrs, authHdr.c_str());
+    }
+    std::string inmHdr;
+    if (etagIn && etagIn[0]) {
+        inmHdr = std::string("If-None-Match: ") + etagIn;
+        hdrs = curl_slist_append(hdrs, inmHdr.c_str());
+    }
     CancelCtx cc; cc.cb = cb;
+    std::string etagGot;
 
     curl_easy_setopt(h, CURLOPT_URL, url.c_str());
     curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, writeBodyCb);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, body);
+    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, apiHdrCb);
+    curl_easy_setopt(h, CURLOPT_HEADERDATA, &etagGot);
     curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, cancelXferCb);
     curl_easy_setopt(h, CURLOPT_XFERINFODATA, &cc);
     curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
@@ -524,6 +636,7 @@ static bool httpGetOnce(const std::string& url, std::string* body,
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(h);
     *statusOut = code;
+    if (etagOut && !etagGot.empty()) *etagOut = etagGot;
 
     if (isCancelled(cb)) { if (err) *err = "cancelled"; return false; }
     if (rc != CURLE_OK) {
@@ -534,7 +647,9 @@ static bool httpGetOnce(const std::string& url, std::string* body,
         }
         return false;
     }
+    if (code == 304) return true;   // Not Modified：内容未变，不消耗配额
     if (code != 200) {
+        if (code == 403 || code == 429) g_rateLimited = true;   // 3.5：撞限流即熔断本次刷新
         if (err) {
             char b[96];
             snprintf(b, sizeof(b), "HTTP %ld%s", code, code == 403 ? " rate limit" : "");
@@ -545,15 +660,23 @@ static bool httpGetOnce(const std::string& url, std::string* body,
     return true;
 }
 
-bool netFetchLatest(const char* repo, ReleaseInfo* out, const NetCallbacks* cb)
+bool netRateLimited() { return g_rateLimited; }
+void netResetRateLimit() { g_rateLimited = false; }
+bool netHasGithubToken() { return !g_ghToken.empty(); }
+
+bool netFetchLatest(const char* repo, ReleaseInfo* out, const NetCallbacks* cb,
+                    const char* etagIn, std::string* etagOut, bool* notModified)
 {
     if (!out) return false;
     out->ok = false;
     out->assets.clear();
     out->err.clear();
     out->source.clear();
+    if (notModified) *notModified = false;
+    if (etagOut) etagOut->clear();
     if (!repo || !*repo) { out->err = "empty repo"; return false; }
     loadConfigOnce();
+    if (g_rateLimited) { out->err = "rate limited (skipped until next refresh)"; return false; }
     if (!netInitImpl()) { out->err = "network init failed"; return false; }
 
     std::string direct = std::string("https://api.github.com/repos/") + repo + "/releases/latest";
@@ -572,21 +695,39 @@ bool netFetchLatest(const char* repo, ReleaseInfo* out, const NetCallbacks* cb)
             if (isCancelled(cb)) { out->err = "cancelled"; return false; }
             std::string err;
             long code = 0;
-            if (!httpGetOnce(c.url, &body, &code, &err, cb)) {
+            std::string etagGot;
+            if (!httpGetOnce(c.url, &body, &code, &err, cb, c.mirrorIdx < 0, etagIn, &etagGot)) {
                 lastWhy = err;
                 if (err == "cancelled") { out->err = "cancelled"; return false; }
+                if (g_rateLimited) break;
                 continue;
+            }
+            if (code == 304) {
+                // 内容未变：沿用旧数据，不消耗配额
+                out->ok = true;
+                out->source = c.name;
+                if (etagOut) *etagOut = etagGot.empty() ? std::string(etagIn ? etagIn : "") : etagGot;
+                if (notModified) *notModified = true;
+                if (c.mirrorIdx >= 0) g_mirrors[c.mirrorIdx].badApi = 0;
+                else g_directBadApi = false;
+                return true;
             }
             ReleaseInfo tmp;
             if (ghParseRelease(body, &tmp)) {
                 *out = tmp;
+                out->ok = true;
                 out->source = c.name;
+                if (etagOut) *etagOut = etagGot;
                 if (c.mirrorIdx >= 0) g_mirrors[c.mirrorIdx].badApi = 0;
                 else g_directBadApi = false;
                 return true;
             }
             lastWhy = tmp.err.empty() ? "parse failed" : tmp.err;
             break;
+        }
+        if (g_rateLimited) {
+            out->err = "HTTP 403/429 rate limit";
+            return false;
         }
         if (c.mirrorIdx >= 0) g_mirrors[c.mirrorIdx].badApi++;
         else g_directBadApi = true;

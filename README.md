@@ -9,11 +9,22 @@
 一个纯 libnx C++ 编写的 Nintendo Switch 自制插件管家：管理已安装插件/覆盖菜单/工具与系统模块，在线检查与安装推荐插件，重启引导到 hekate，提供 CFW 诊断、一键修复与 fix.txt 导出，还内置局域网 MCP 服务器让 AI 客户端直接读写 SD 卡。
 
 - 更新地址 / Releases：<https://github.com/niufox/SwitchPluginManager/releases>
-- 当前版本：**v3.4.0**（MIT License）
+- 当前版本：**v3.5.0**（MIT License）
 
 ![已安装](docs/screenshots/zh/01-installed.png)
 ![后台下载](docs/screenshots/zh/05-job-bar.png)
 ![诊断一键修复](docs/screenshots/zh/10-diag-fix.png)
+
+## v3.5.0 新特性
+
+- **GitHub API 限流防护**：版本检查改用 ETag 条件请求（304 不耗配额），自动刷新改为 6 小时一次；撞到 403/429 立即熔断本次刷新并退避（1 小时后才重试，失败退避 5→15 分钟）。`config.ini` 新增可选 `github_token=`，配置后仅直连 GitHub 时携带 `Authorization: Bearer`，不会发给镜像。
+- **推荐页筛选 + 搜索**：`Y` 循环切换 筛选（全部 / 仅适配 / 已安装 / 可更新 / 未安装），`ZR` 调起系统键盘按名称、简介、TID/文件名或仓库搜索，顶部实时显示 `命中数/28`。
+- **一键套餐 + 插件依赖**：`ZL` 打开 4 套预设（新手基础包 / 折腾全家桶 / 文件与工具 / 串流与联机），自动展开硬依赖（如 `Ultrahand/ReverseNX-RT → nx-ovlloader`、`ReverseNX-RT → SaltyNX`）、去重并跳过已装项，加入等待池后按队列安装；单独安装覆盖菜单类插件时也会自动补依赖。
+- **MCP 默认安全**：首次运行自动生成 24 位随机访问令牌写回 `config.ini` 的 `mcp_token`，MCP 页同步显示鉴权提示；只有手动清空该值才退回免鉴权（仅限内网）。
+- **固件升级体检 + 一键全部更新**：启动时对比上次运行的固件号，发现升级就弹框列出需关注的已安装插件（不适配 / 注意 / 未验证）；已安装页按 `Y` 把所有可更新项一次性加入等待池。
+- **存储上限**：`backup_cap_mb=1024`（默认 1 GB）限制回收站 + 备份总占用，启动时超限按最旧优先自动清理。
+- **更稳的工程底座**：纯逻辑（版本比较、筛选/搜索、限流策略、预设与依赖）抽到 `core.cpp` / `preset.cpp`，94 条宿主单测接入 CI；构建加入 `-ffile-prefix-map`（可复现），CI 产出 `PluginManager.nro.sha256` 并生成 GitHub 构建来源证明。
+- **适配表复核**：11 条「未验证」逐条复核 README 与最新 Release（2026-12-21），上游仍未声明固件范围，结论维持「未验证」并补全依据版本与日期。
 
 ## v3.4.0 新特性
 
@@ -44,6 +55,10 @@
   mirrors=1
   direct_first=1
   custom_mirrors=
+  # 3.5：可选 GitHub token（只用于提升 API 配额，仅直连发送，不会发给镜像）
+  github_token=
+  # 3.5：回收站 + 备份总容量上限（MB，默认 1024）
+  backup_cap_mb=1024
   # 内置 MCP 服务器（MCP 页按 A 启动）
   mcp_port=8765
   mcp_token=
@@ -52,7 +67,8 @@
   ```
   - `mirrors=0` 关闭镜像只用直连；`direct_first=1` 直连排最前，`0` 镜像优先。
   - `custom_mirrors=` 填自定义前缀（逗号/分号分隔，如 `https://gh-proxy.com/`），自定义项始终优先。
-  - `mcp_port` 监听端口（默认 8765）；`mcp_token` 访问令牌（留空=免鉴权，仅限可信内网）；`mcp_ro=1` 默认只读；`mcp_allow_reboot=1` 额外暴露 `reboot_to_hekate`（默认关闭）。
+  - `github_token`（3.5 可选）：GitHub API token，仅直连请求携带；`backup_cap_mb`（3.5）：回收站+备份上限，默认 1024 MB。
+  - `mcp_port` 监听端口（默认 8765）；`mcp_token` 访问令牌（3.5 起首次运行自动生成并写回；只有清空才免鉴权，仅限可信内网）；`mcp_ro=1` 默认只读；`mcp_allow_reboot=1` 额外暴露 `reboot_to_hekate`（默认关闭）。
 - 关于页显示网络配置、可用镜像列表与配置路径；三语文案同步。
 
 **2026-12-20 本机 curl 实测结果（测试资产 177,416 字节，sha256 前缀 `089ecb8c`）：**
@@ -108,7 +124,7 @@
 - 详情页显示「适配固件：声明范围 ｜ 当前固件」、注意事项与依据链接（含核对日期）。
 - 安装前拦截：非「适配」插件按 A 会弹确认框，默认选中「取消」；明确不适配需要手动选择「仍要下载」二次确认。
 - 诊断页新增「插件固件适配」检查；关于页显示当前固件与适配摘要（哪些适配/注意/不适配）。
-- 完整 28 条表、依据 URL、核对日期（2026-12-20）与数据差异备注见 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)。
+- 完整 28 条表、依据 URL、核对日期（2026-12-21）与数据差异备注见 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)。
 
 ### 7. 内置 MCP 服务器（局域网 SD 卡读写）
 侧栏新增第 5 个页签 **MCP**（关于挪到第 6 位），点一下 `A` 即可在 Switch 上启动一个轻量的 **Streamable HTTP MCP 服务器**（C++ / libnx socket，无第三方依赖），让 Claude Code、Codex、WorkBuddy 等支持 MCP 的 AI 客户端直接读写 SD 卡。
@@ -178,8 +194,8 @@
 
 | 页面 | 按键 |
 | --- | --- |
-| 通用 | `L/R` 切换标签页；`+` 退出；关于/诊断列表 `Y` 切换语言（诊断页 `Y` 导出 fix.txt） |
-| 已安装 / 推荐 | `↑/↓` 选择条目；`A` 进入详情；`X` 检查更新 |
+| 通用 | `L/R` 切换标签页；`+` 退出；关于/MCP/重启引导 `Y` 切换语言（诊断页 `Y` 导出 fix.txt） |
+| 已安装 / 推荐 | `↑/↓` 选择条目；`A` 进入详情；`X` 检查更新；已安装 `Y` 一键全部更新；推荐 `Y` 筛选、`ZR` 搜索、`ZL` 一键套餐 |
 | 详情 | `A` 安装/下载（已安装系统模块为启用/停用）；`B` 返回；推荐详情 `X` 清理缓存；诊断详情 `X` 一键修复；崩溃详情 `A` 查看 |
 | 后台任务完成弹框 | `A` 立即安装；`B` 稍后（保留缓存） |
 | 修复 / 引导弹框 | `A` 确认（重启到 hekate）；`B` 取消/关闭；不适配确认框 `←/→` 切换、默认取消 |

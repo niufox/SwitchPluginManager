@@ -39,7 +39,17 @@ void netSetRoot(const char* root);
 void netReloadConfig();
 
 // 拉取 GitHub 最新 release（含资产列表）；失败时 out->err 给出原因与各线路记录
-bool netFetchLatest(const char* repo, ReleaseInfo* out, const NetCallbacks* cb = nullptr);
+// 3.5 限流防护：
+//   etagIn / etagOut  —— 条件请求（If-None-Match）；命中 304 时返回 true 且 *notModified=true（不消耗未认证配额）
+//   notModified        —— 可为空；304 时置 true
+bool netFetchLatest(const char* repo, ReleaseInfo* out, const NetCallbacks* cb = nullptr,
+                    const char* etagIn = nullptr, std::string* etagOut = nullptr, bool* notModified = nullptr);
+
+// 3.5：本次会话是否已撞到 GitHub API 限流（403/429）。撞到后本次刷新剩余请求直接跳过，避免整点报复性重试。
+bool netRateLimited();
+void netResetRateLimit();
+// 3.5：是否配置了 github_token（配置后 API 走 Authorization: Bearer，仅直连发送，不发给镜像）
+bool netHasGithubToken();
 
 // 去掉 tag 前缀 v / V
 std::string netCleanTag(const std::string& tag);
@@ -53,6 +63,8 @@ bool netDownload(const std::string& url, const std::string& dest,
 struct NetStatus {
     bool mirrorsEnabled = true;
     bool directFirst = true;
+    bool hasToken = false;    // 3.5：config.ini 配了 github_token
+    bool rateLimited = false; // 3.5：本次会话已撞到 API 限流
     std::string configPath;
     std::string mirrorList;   // 逗号分隔的已启用镜像主机名
 };

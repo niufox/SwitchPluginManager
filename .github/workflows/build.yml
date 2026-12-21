@@ -8,6 +8,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     container:
       image: devkitpro/devkita64:latest
       options: --user root
@@ -41,13 +45,31 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -DMCP_TEST_NO_ZLIB -Isource tools/mcp_test.cpp source/mcp.cpp -lpthread -o /tmp/mcp_test
           /tmp/mcp_test
 
-      - name: Build
+      - name: Host unit tests (core logic + presets)
         run: |
+          command -v g++ >/dev/null 2>&1 || dkp-pacman -S --noconfirm --needed gcc
+          g++ -std=c++17 -Wall -Wextra -Isource tools/core_test.cpp source/core.cpp source/preset.cpp source/strings.cpp -o /tmp/core_test
+          /tmp/core_test
+
+      - name: Build (reproducible)
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
+          echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
           make -j"$(nproc)"
+          sha256sum PluginManager.nro | awk '{print $1 "  PluginManager.nro"}' > PluginManager.nro.sha256
+          cat PluginManager.nro.sha256
 
       - name: Upload nro
         uses: actions/upload-artifact@v4
         with:
           name: PluginManager-nro
-          path: PluginManager.nro
+          path: |
+            PluginManager.nro
+            PluginManager.nro.sha256
           if-no-files-found: error
+
+      - name: Build provenance attestation
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: PluginManager.nro

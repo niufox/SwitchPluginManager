@@ -28,6 +28,12 @@
 #include "compat.h"
 #include "mcp.h"
 #include "bg.h"
+#include "core.h"
+#include "preset.h"
+
+#ifdef __SWITCH__
+#include <switch/applets/swkbd.h>
+#endif
 
 #if __has_include(<switch/display/framebuffer.h>)
 #include <switch/display/framebuffer.h>
@@ -94,6 +100,8 @@ enum {
     HOT_COMPAT_YES, HOT_COMPAT_NO,
     HOT_MCP_TOGGLE, HOT_MCP_RO,
     HOT_WAITPOOL, HOT_WAIT_CLOSE, HOT_WAIT_DEL, HOT_WAIT_ROW,
+    HOT_REC_FILTER, HOT_REC_SEARCH, HOT_REC_CLEAR,
+    HOT_PRESET_ROW, HOT_PRESET_CLOSE, HOT_FWCHK_OK,
 };
 struct Hot { int x, y, w, h, act, arg; };
 static std::vector<Hot> g_hots;
@@ -539,6 +547,81 @@ static void mkdirP(const std::string& p)
     mkdir(p.c_str(), 0777);
 }
 
+// ------------------------------------------------------------------ 3.5：回收站 / 备份 容量上限
+static std::string iniValue(const std::string& content, const std::string& key);
+static void toast(const std::string& s);
+
+static unsigned long long pathSize(const std::string& p)
+{
+    struct stat st;
+    if (stat(p.c_str(), &st) != 0) return 0;
+    if (S_ISDIR(st.st_mode)) {
+        unsigned long long t = 0;
+        std::vector<std::string> fl = listDir(p);
+        for (size_t i = 0; i < fl.size(); i++) t += pathSize(p + "/" + fl[i]);
+        return t;
+    }
+    return (unsigned long long)st.st_size;
+}
+
+static void removeAll(const std::string& p)
+{
+    struct stat st;
+    if (stat(p.c_str(), &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        std::vector<std::string> fl = listDir(p);
+        for (size_t i = 0; i < fl.size(); i++) removeAll(p + "/" + fl[i]);
+        rmdir(p.c_str());
+    } else {
+        remove(p.c_str());
+    }
+}
+
+static unsigned long long backupCapBytes()
+{
+    std::string cfg = readFileSmall(std::string("sdmc:") + "/switch/PluginManager/config.ini", 65536);
+    std::string v = iniValue(cfg, "backup_cap_mb");
+    long mb = v.empty() ? 1024 : atol(v.c_str());
+    if (mb <= 0) mb = 1024;
+    if (mb > 65536) mb = 65536;
+    return (unsigned long long)mb * 1024ULL * 1024ULL;
+}
+
+// 超过 backup_cap_mb（默认 1024 MB）时，按修改时间从旧到新删除 trash/ 与 backup/ 下的条目
+static void pruneStorage()
+{
+    std::string base = std::string("sdmc:") + "/switch/PluginManager";
+    std::string dirs[2] = { base + "/trash", base + "/backup" };
+    unsigned long long cap = backupCapBytes();
+    unsigned long long total = 0;
+    for (int d = 0; d < 2; d++) total += pathSize(dirs[d]);
+    if (total <= cap) return;
+
+    struct Child { std::string path; long mtime; unsigned long long bytes; };
+    std::vector<Child> kids;
+    for (int d = 0; d < 2; d++) {
+        std::vector<std::string> fl = listDir(dirs[d]);
+        for (size_t i = 0; i < fl.size(); i++) {
+            Child c;
+            c.path = dirs[d] + "/" + fl[i];
+            c.mtime = fileMTime(c.path);
+            c.bytes = pathSize(c.path);
+            kids.push_back(c);
+        }
+    }
+    std::sort(kids.begin(), kids.end(), [](const Child& a, const Child& b) {
+        if (a.mtime != b.mtime) return a.mtime < b.mtime;
+        return a.path < b.path;
+    });
+    bool removedAny = false;
+    for (size_t i = 0; i < kids.size() && total > cap; i++) {
+        removeAll(kids[i].path);
+        total = total > kids[i].bytes ? total - kids[i].bytes : 0;
+        removedAny = true;
+    }
+    if (removedAny) toast(L(S_CAP_CLEANED));
+}
+
 static std::string fmtDate(long t)
 {
     if (t <= 0) return std::string("-");
@@ -620,6 +703,15 @@ static bool                     g_diagDone = false;
 static int  g_tab = TAB_INST;
 static int  g_sel[TAB_COUNT] = { 0, 0, 0, 0, 0, 0 };
 static int  g_scroll[TAB_COUNT] = { 0, 0, 0, 0, 0, 0 };
+
+// 3.5：推荐页筛选 / 搜索；一键套餐弹框；固件变化体检弹框
+static int         g_recFilter = REC_FILTER_ALL;
+static std::string g_recQuery;
+static bool        g_presetDialog = false;
+static int         g_presetSel = 0;
+static bool        g_fwDialog = false;
+static std::string g_fwOld;
+static std::vector<std::string> g_fwChkLines;
 
 // 详情层：0 无 1 已装项 2 推荐项 3 崩溃报告 4 诊断项
 static int  g_detailKind = 0;
@@ -730,19 +822,7 @@ static void toast(const char* s) { toast(std::string(s ? s : "")); }
 
 static int cmpVer(const std::string& a, const std::string& b)
 {
-    const char* pa = a.c_str();
-    const char* pb = b.c_str();
-    for (int seg = 0; seg < 4; seg++) {
-        while (*pa && (*pa < '0' || *pa > '9')) pa++;
-        while (*pb && (*pb < '0' || *pb > '9')) pb++;
-        int va = 0, vb = 0;
-        bool ha = false, hb = false;
-        while (*pa >= '0' && *pa <= '9') { va = va * 10 + (*pa - '0'); pa++; ha = true; }
-        while (*pb >= '0' && *pb <= '9') { vb = vb * 10 + (*pb - '0'); pb++; hb = true; }
-        if (!ha && !hb) break;
-        if (va != vb) return va < vb ? -1 : 1;
-    }
-    return 0;
+    return coreVerCmp(a, b);   // 3.5：纯逻辑移到 core.cpp，由 tools/core_test.cpp 单测覆盖
 }
 
 // ------------------------------------------------------------------ 固件适配查询
@@ -805,6 +885,9 @@ static void clampSelections()
     if (g_detailKind == 4 && (g_detailIdx < 0 || g_detailIdx >= (int)g_diag.size())) g_detailKind = 0;
     if (g_detailKind == 0) g_detailIdx = 0;
 }
+
+static Item* installedByDb(int di);
+static void rebuildRecView();
 
 static void scanCard()
 {
@@ -898,20 +981,7 @@ static void scanCard()
         }
     }
 
-    g_rec.clear();
-    for (int i = 0; i < kDbCount; i++) g_rec.push_back(i);
-    auto compatRank = [](int di) -> int {
-        CompatStatus st = compatStatusForKey(kDb[di].key);
-        if (st == COMPAT_BAD) return 2;       // 不适配沉底
-        if (st == COMPAT_UNKNOWN) return 1;   // 未验证其次
-        return 0;                             // 适配 / 注意
-    };
-    std::sort(g_rec.begin(), g_rec.end(), [&](int a, int b) {
-        if (kDb[a].essential != kDb[b].essential) return kDb[a].essential > kDb[b].essential;
-        int ra = compatRank(a), rb = compatRank(b);
-        if (ra != rb) return ra < rb;
-        return a < b;
-    });
+    rebuildRecView();
 
     g_crash.clear();
     const char* dirs[3] = { "/atmosphere/fatal_errors", "/atmosphere/fatal_reports", "/atmosphere/crash_reports" };
@@ -931,6 +1001,64 @@ static Item* installedByDb(int di)
     for (size_t i = 0; i < g_inst.size(); i++)
         if (g_inst[i].db == di) return &g_inst[i];
     return nullptr;
+}
+
+// 3.5：按当前筛选模式 + 关键词 + 语言重建推荐列表（排序：必装 → 适配度 → 原始顺序）
+static void rebuildRecView()
+{
+    g_rec.clear();
+    for (int i = 0; i < kDbCount; i++) {
+        Item* it = installedByDb(i);
+        bool inst = (it != nullptr);
+        bool upd = inst && (it->verdict == VER_UPDATE);
+        CompatStatus st = compatStatusForKey(kDb[i].key);
+        bool cok = (st == COMPAT_OK || st == COMPAT_NOTE);
+        if (!coreMatchFilter(inst, upd, cok, g_recFilter)) continue;
+        std::string desc = (kDb[i].desc && kDb[i].desc[g_lang]) ? kDb[i].desc[g_lang] : "";
+        if (!coreMatchItem(kDb[i].name ? kDb[i].name : "", desc,
+                           kDb[i].key ? kDb[i].key : "", kDb[i].repo ? kDb[i].repo : "", g_recQuery)) continue;
+        g_rec.push_back(i);
+    }
+    auto compatRank = [](int di) -> int {
+        CompatStatus st = compatStatusForKey(kDb[di].key);
+        if (st == COMPAT_BAD) return 2;       // 不适配沉底
+        if (st == COMPAT_UNKNOWN) return 1;   // 未验证其次
+        return 0;                             // 适配 / 注意
+    };
+    std::sort(g_rec.begin(), g_rec.end(), [&](int a, int b) {
+        if (kDb[a].essential != kDb[b].essential) return kDb[a].essential > kDb[b].essential;
+        int ra = compatRank(a), rb = compatRank(b);
+        if (ra != rb) return ra < rb;
+        return a < b;
+    });
+    if (g_sel[TAB_REC] >= (int)g_rec.size()) g_sel[TAB_REC] = g_rec.empty() ? 0 : (int)g_rec.size() - 1;
+    if (g_sel[TAB_REC] < 0) g_sel[TAB_REC] = 0;
+    if (g_scroll[TAB_REC] > g_sel[TAB_REC]) g_scroll[TAB_REC] = g_sel[TAB_REC];
+}
+
+// 3.5：固件升级后体检——记住上次运行时的固件号，变了就弹框列出需要关注的已安装插件
+static void fwCheckupOnStartup()
+{
+    if (g_fw.empty() || g_fw == "?") return;
+    std::string p = std::string(ROOT) + "/switch/PluginManager/last_fw.txt";
+    std::string old = readFileSmall(p, 64);
+    while (!old.empty() && (old.back() == '\n' || old.back() == '\r' || old.back() == ' ')) old.pop_back();
+    if (!old.empty() && old != g_fw) {
+        g_fwOld = old;
+        g_fwChkLines.clear();
+        for (size_t i = 0; i < g_inst.size(); i++) {
+            const Item& it = g_inst[i];
+            if (it.db < 0) continue;
+            CompatStatus st = compatStatusForKey(kDb[it.db].key);
+            if (st == COMPAT_BAD || st == COMPAT_NOTE || st == COMPAT_UNKNOWN)
+                g_fwChkLines.push_back(it.name + "  ·  " + compatText(st));
+        }
+        g_fwDialog = true;
+    }
+    if (old != g_fw) {
+        mkdirP(std::string(ROOT) + "/switch/PluginManager");
+        writeFileAll(p, g_fw + "\n");
+    }
 }
 
 // ------------------------------------------------------------------ 忙碌 / 进度
@@ -980,6 +1108,7 @@ struct LiveVer {
     std::string tag, date, url, assetName, assetUrl;
     unsigned long long assetSize = 0;
     long long when = 0;
+    std::string etag;       // 3.5：ETag 条件请求缓存（304 不消耗 API 配额）
 };
 static std::map<std::string, LiveVer> g_liveVer;   // repo -> 线上最新 release
 static LiveVer g_appLive;                          // 插件管家自身最新 release
@@ -1015,6 +1144,7 @@ static void recomputeVerdicts()
         if (di >= 0 && kDb[di].latest) g_inst[i].vLatest = kDb[di].latest;
         computeVerdict(g_inst[i]);
     }
+    rebuildRecView();   // 3.5：「可更新」筛选依赖最新 verdict
 }
 
 static void applyAppUpdate()
@@ -1038,15 +1168,15 @@ static void saveVerCache()
     std::string path = verCachePath(), tmp = path + ".pmtmp";
     FILE* f = fopen(tmp.c_str(), "wb");
     if (!f) return;
-    fprintf(f, "# PluginManager version cache v1\n");
+    fprintf(f, "# PluginManager version cache v2\n");
     if (g_appLiveOk)
-        fprintf(f, "app\t%s\t%s\t%s\t%lld\t%s\t%s\t%llu\n", g_appLive.tag.c_str(), g_appLive.date.c_str(),
+        fprintf(f, "app\t%s\t%s\t%s\t%lld\t%s\t%s\t%llu\t%s\n", g_appLive.tag.c_str(), g_appLive.date.c_str(),
                 g_appLive.url.c_str(), g_appLive.when, g_appLive.assetName.c_str(), g_appLive.assetUrl.c_str(),
-                g_appLive.assetSize);
+                g_appLive.assetSize, g_appLive.etag.c_str());
     for (std::map<std::string, LiveVer>::iterator it = g_liveVer.begin(); it != g_liveVer.end(); ++it) {
         const LiveVer& lv = it->second;
-        fprintf(f, "%s\t%s\t%s\t%s\t%lld\t%s\t%s\t%llu\n", it->first.c_str(), lv.tag.c_str(), lv.date.c_str(),
-                lv.url.c_str(), lv.when, lv.assetName.c_str(), lv.assetUrl.c_str(), lv.assetSize);
+        fprintf(f, "%s\t%s\t%s\t%s\t%lld\t%s\t%s\t%llu\t%s\n", it->first.c_str(), lv.tag.c_str(), lv.date.c_str(),
+                lv.url.c_str(), lv.when, lv.assetName.c_str(), lv.assetUrl.c_str(), lv.assetSize, lv.etag.c_str());
     }
     fclose(f);
     remove(path.c_str());
@@ -1075,6 +1205,7 @@ static void loadVerCache()
         lv.tag = fs[1]; lv.date = fs[2]; lv.url = fs[3];
         lv.when = atoll(fs[4].c_str());
         lv.assetName = fs[5]; lv.assetUrl = fs[6]; lv.assetSize = strtoull(fs[7].c_str(), nullptr, 10);
+        if (fs.size() > 8) lv.etag = fs[8];
         if (fs[0] == "app") { g_appLive = lv; g_appLiveOk = true; }
         else if (!fs[0].empty()) g_liveVer[fs[0]] = lv;
         if (lv.when > g_lastUpdAt) g_lastUpdAt = lv.when;
@@ -1132,6 +1263,40 @@ static std::atomic<int>  g_updDoneCnt(0), g_updTotalCnt(0);
 static std::map<std::string, LiveVer> g_updRes;
 static LiveVer g_updApp;
 static bool g_updAppOk = false;
+static std::atomic<bool> g_updRateLimited(false);
+
+// 3.5：带 ETag 条件请求的拉取；304 时沿用旧数据并刷新时间戳/ETag（不消耗 API 配额）
+// 返回 true 表示有可用结果（含 304）；false 表示失败。rateLimited 置位后本轮剩余请求直接跳过。
+static bool fetchLatestCached(const std::string& repo, LiveVer* out, LiveVer* appOut, bool app)
+{
+    std::string etagIn;
+    if (app) { if (g_appLiveOk) etagIn = g_appLive.etag; }
+    else { std::map<std::string, LiveVer>::iterator it = g_liveVer.find(repo); if (it != g_liveVer.end()) etagIn = it->second.etag; }
+    ReleaseInfo ri;
+    std::string etagOut;
+    bool notMod = false;
+    if (!netFetchLatest(repo.c_str(), &ri, nullptr, etagIn.c_str(), &etagOut, &notMod)) {
+        if (netRateLimited()) g_updRateLimited.store(true, std::memory_order_release);
+        return false;
+    }
+    if (notMod) {
+        LiveVer old;
+        if (app) { if (!g_appLiveOk) return false; old = g_appLive; }
+        else {
+            std::map<std::string, LiveVer>::iterator it = g_liveVer.find(repo);
+            if (it == g_liveVer.end()) return false;
+            old = it->second;
+        }
+        old.when = epochNow();
+        if (!etagOut.empty()) old.etag = etagOut;
+        if (app) *appOut = old; else *out = old;
+        return true;
+    }
+    LiveVer lv = app ? liveFromAppRelease(ri) : liveFromRelease(repo, ri, "");
+    lv.etag = etagOut;
+    if (app) *appOut = lv; else *out = lv;
+    return true;
+}
 
 static void updThreadEntry(void*)
 {
@@ -1143,16 +1308,20 @@ static void updThreadEntry(void*)
     }
     g_updTotalCnt.store((int)repos.size() + 1);
     g_updDoneCnt.store(0);
+    g_updRateLimited.store(false, std::memory_order_release);
     for (size_t i = 0; i < repos.size(); i++) {
         if (g_updStop.load()) { g_updDoneFlag.store(true, std::memory_order_release); return; }
-        ReleaseInfo ri;
-        if (netFetchLatest(repos[i].c_str(), &ri))
-            g_updRes[repos[i]] = liveFromRelease(repos[i], ri, "");
+        if (g_updRateLimited.load()) { g_updDoneCnt.fetch_add(1); continue; }
+        LiveVer lv;
+        if (fetchLatestCached(repos[i], &lv, nullptr, false))
+            g_updRes[repos[i]] = lv;
         g_updDoneCnt.fetch_add(1);
     }
     if (g_updStop.load()) { g_updDoneFlag.store(true, std::memory_order_release); return; }
-    ReleaseInfo ar;
-    if (netFetchLatest("niufox/SwitchPluginManager", &ar)) { g_updApp = liveFromAppRelease(ar); g_updAppOk = true; }
+    if (!g_updRateLimited.load()) {
+        LiveVer alv;
+        if (fetchLatestCached("niufox/SwitchPluginManager", nullptr, &alv, true)) { g_updApp = alv; g_updAppOk = true; }
+    }
     g_updDoneCnt.fetch_add(1);
     g_updDoneFlag.store(true, std::memory_order_release);
 }
@@ -1172,6 +1341,8 @@ static void mergeUpdResults()
     if (!g_appUpdateVer.empty() && notifiedVer != g_appUpdateVer) {
         notifiedVer = g_appUpdateVer;
         toast(std::string(L(S_SELFUPD_AVAIL)) + " v" + g_appUpdateVer + "  ·  " + L(S_SELFUPD_ACT));
+    } else if (g_updRateLimited.load()) {
+        toast(L(S_RATE_LIMIT));
     }
 }
 
@@ -1194,6 +1365,7 @@ static bool startUpdThread()
 {
     if (g_updRunning.load()) return true;
     if (!netInit()) return false;
+    netResetRateLimit();     // 3.5：每次新一轮刷新重新计数（会话内 403 熔断只作用于“这一轮”）
     g_updRes.clear();
     g_updAppOk = false;
     g_updStop.store(false);
@@ -1228,28 +1400,42 @@ static void checkUpdates()
 {
     stopUpdThreadAndJoin();
     if (!netInit()) { toast(L(S_NETFAIL)); return; }
+    netResetRateLimit();
+    g_updRateLimited.store(false, std::memory_order_release);
     std::vector<std::string> repos;
     for (int i = 0; i < kDbCount; i++) {
         if (!kDb[i].repo || !kDb[i].repo[0]) continue;
         std::string r = kDb[i].repo;
         if (std::find(repos.begin(), repos.end(), r) == repos.end()) repos.push_back(r);
     }
-    int total = (int)repos.size() + 1, okCnt = 0, failCnt = 0;
+    int total = (int)repos.size() + 1, okCnt = 0, failCnt = 0, skipCnt = 0, notModCnt = 0;
     std::string lastErr;
     for (int n = 0; n < total; n++) {
         std::string label = (n < (int)repos.size()) ? repos[n] : std::string("PluginManager");
         char sub[160];
         snprintf(sub, sizeof(sub), "%s  (%d/%d)", label.c_str(), n + 1, total);
         showBusy(L(S_CHECKING), sub, (double)n / (double)total);
-        ReleaseInfo ri;
+        if (netRateLimited()) { skipCnt += total - n; break; }
         if (n < (int)repos.size()) {
-            if (netFetchLatest(repos[n].c_str(), &ri)) {
-                g_liveVer[repos[n]] = liveFromRelease(repos[n], ri, "");
+            LiveVer before;
+            std::map<std::string, LiveVer>::iterator it = g_liveVer.find(repos[n]);
+            bool had = (it != g_liveVer.end());
+            if (had) before = it->second;
+            LiveVer lv;
+            ReleaseInfo ri;
+            std::string etagOut;
+            bool notMod = false;
+            if (netFetchLatest(repos[n].c_str(), &ri, nullptr, had ? before.etag.c_str() : "", &etagOut, &notMod)) {
+                if (notMod && had) { lv = before; lv.when = epochNow(); if (!etagOut.empty()) lv.etag = etagOut; notModCnt++; }
+                else { lv = liveFromRelease(repos[n], ri, ""); lv.etag = etagOut; }
+                g_liveVer[repos[n]] = lv;
                 okCnt++;
             } else { failCnt++; if (lastErr.empty()) lastErr = ri.err; }
         } else {
-            if (netFetchLatest("niufox/SwitchPluginManager", &ri)) { g_appLive = liveFromAppRelease(ri); g_appLiveOk = true; okCnt++; }
-            else { failCnt++; if (lastErr.empty()) lastErr = ri.err; }
+            LiveVer alv;
+            if (fetchLatestCached("niufox/SwitchPluginManager", nullptr, &alv, true)) {
+                g_appLive = alv; g_appLiveOk = true; okCnt++;
+            } else { failCnt++; if (lastErr.empty()) lastErr = netRateLimited() ? "HTTP 403/429 rate limit" : "failed"; }
         }
     }
     applyLiveToDb();
@@ -1258,12 +1444,14 @@ static void checkUpdates()
     saveVerCache();
     g_lastUpdAt = epochNow();
     showBusy(L(S_CHECKING), L(S_DONE), 1.0);
-    char b[360];
-    if (failCnt > 0) {
+    char b[420];
+    if (netRateLimited()) {
+        snprintf(b, sizeof(b), "%s %d/%d  ·  %s (%d)  ·  %s", L(S_DONE), okCnt, total, L(S_RATE_LIMIT), skipCnt, L(S_RATE_LIMIT_HINT));
+    } else if (failCnt > 0) {
         snprintf(b, sizeof(b), "%s %d/%d  ·  %s %d: %s", L(S_DONE), okCnt, total,
                  L(S_FAIL), failCnt, lastErr.empty() ? "-" : lastErr.c_str());
     } else {
-        snprintf(b, sizeof(b), "%s %d/%d", L(S_DONE), okCnt, total);
+        snprintf(b, sizeof(b), "%s %d/%d  ·  304 %d", L(S_DONE), okCnt, total, notModCnt);
     }
     std::string msg = b;
     if (!g_appUpdateVer.empty())
@@ -1902,10 +2090,12 @@ static void pollJobCore()
 }
 
 static bool waitPoolContains(int di);
+static void ensureDepsQueued(int di);
 
 static void startInstallNow(int di, bool fromCache)
 {
     if (di < 0 || di >= kDbCount) return;
+    ensureDepsQueued(di);   // 3.5：覆盖菜单类插件先把缺失的 nx-ovlloader / SaltyNX 等依赖排进队列
     const DbEntry& e = kDb[di];
 
     if (jobIsActive()) {
@@ -1993,6 +2183,104 @@ static bool waitPoolContains(int di)
     for (size_t i = 0; i < g_waitPool.size(); i++)
         if (g_waitPool[i].dbIndex == di) return true;
     return false;
+}
+
+static void buildInstalledSnapshot(std::vector<bool>* installed)
+{
+    installed->assign((size_t)kDbCount, false);
+    for (size_t i = 0; i < g_inst.size(); i++)
+        if (g_inst[i].db >= 0 && g_inst[i].db < kDbCount) (*installed)[g_inst[i].db] = true;
+}
+
+// 3.5：依赖前置——安装某插件前，把未安装且在等待池/当前任务里都没有的依赖先排进去
+static void ensureDepsQueued(int di)
+{
+    static bool inEnsure = false;
+    if (inEnsure) return;
+    if (di < 0 || di >= kDbCount) return;
+    std::vector<bool> installed;
+    buildInstalledSnapshot(&installed);
+    std::vector<int> deps = presetDepPlan(di, installed);
+    if (deps.empty()) return;
+    inEnsure = true;
+    int added = 0;
+    for (size_t i = 0; i < deps.size(); i++) {
+        int dd = deps[i];
+        if (waitPoolContains(dd)) continue;
+        if (jobIsActive() && g_job.jobKind == JOB_INSTALL && g_job.dbIndex == dd) continue;
+        CacheInfo ci;
+        startInstallNow(dd, readCache(dd, &ci));
+        added++;
+    }
+    inEnsure = false;
+    if (added > 0) toast(std::string(L(S_PRESET_DEPS)) + ": +" + std::to_string(added));
+}
+
+// 3.5：一键套餐——把套餐里未安装的插件（连同缺失依赖）按顺序排进下载队列
+static void presetApply(int idx)
+{
+    if (idx < 0 || idx >= kPresetCount) return;
+    std::vector<bool> installed;
+    buildInstalledSnapshot(&installed);
+    std::vector<int> plan = presetPlan(idx, installed);
+    g_presetDialog = false;
+    if (plan.empty()) { toast(L(S_PRESET_NONE)); return; }
+    int added = 0, skipped = 0;
+    bool needNet = false;
+    for (size_t i = 0; i < plan.size(); i++) {
+        int di = plan[i];
+        if (compatStatusForKey(kDb[di].key) == COMPAT_BAD) { skipped++; continue; }
+        CacheInfo ci;
+        bool fc = readCache(di, &ci);
+        if (!fc) needNet = true;
+    }
+    if (needNet && !netInit()) { toast(L(S_NETFAIL)); return; }
+    for (size_t i = 0; i < plan.size(); i++) {
+        int di = plan[i];
+        if (compatStatusForKey(kDb[di].key) == COMPAT_BAD) continue;
+        bool dup = waitPoolContains(di) ||
+                   (jobIsActive() && g_job.jobKind == JOB_INSTALL && g_job.dbIndex == di);
+        if (dup) continue;
+        CacheInfo ci;
+        startInstallNow(di, readCache(di, &ci));
+        added++;
+    }
+    if (added == 0) toast(L(S_PRESET_NONE));
+    else {
+        std::string msg = std::string(L(S_PRESET_ADDED)) + ": " + std::to_string(added);
+        if (skipped > 0) msg += std::string("  ·  ") + L(S_COMPAT_BAD) + " " + std::to_string(skipped);
+        toast(msg);
+    }
+}
+
+// 3.5：一键全部更新——已安装页按 Y，把所有可更新插件排进等待池
+static void updateAllInstalled()
+{
+    std::vector<int> targets;
+    for (size_t i = 0; i < g_inst.size(); i++) {
+        const Item& it = g_inst[i];
+        if (it.db < 0 || it.verdict != VER_UPDATE) continue;
+        if (compatStatusForKey(kDb[it.db].key) == COMPAT_BAD) continue;
+        bool dup = waitPoolContains(it.db) ||
+                   (jobIsActive() && g_job.jobKind == JOB_INSTALL && g_job.dbIndex == it.db);
+        if (dup) continue;
+        targets.push_back(it.db);
+    }
+    if (targets.empty()) { toast(L(S_UPD_ALL_NONE)); return; }
+    bool needNet = false;
+    for (size_t i = 0; i < targets.size(); i++) {
+        CacheInfo ci;
+        if (!readCache(targets[i], &ci)) { needNet = true; break; }
+    }
+    if (needNet && !netInit()) { toast(L(S_NETFAIL)); return; }
+    int added = 0;
+    for (size_t i = 0; i < targets.size(); i++) {
+        CacheInfo ci;
+        bool fc = readCache(targets[i], &ci);
+        startInstallNow(targets[i], fc);
+        added++;
+    }
+    toast(std::string(L(S_UPD_ALL_QUEUED)) + " (" + std::to_string(added) + ")");
 }
 
 // 等待池驱动：当前没有活动任务时，从队首取一个开始安装/下载；若该项直接失败（缓存缺失等）继续取下一个
@@ -2625,7 +2913,10 @@ static void drawMcpPage()
     cy = drawWrapped(ix, cy, iw, L(S_MCP_USAGE), C_DIM) + 6;
 
     std::string tok = st.token.empty() ? std::string(L(S_MCP_TOKEN_NONE)) : st.token;
-    drawFit(ix, cy, iw, std::string(L(S_MCP_TOKEN)) + ": " + tok, C_TEXT);
+    drawFit(ix, cy, iw, std::string(L(S_MCP_TOKEN)) + ": " + tok, st.token.empty() ? C_WARN : C_TEXT);
+    cy += 30;
+    // 3.5：MCP 默认开启令牌鉴权
+    drawFit(ix, cy, iw, L(S_MCP_AUTH_NOTE), st.token.empty() ? C_WARN : C_DIM);
     cy += 30;
 
     std::string mode = st.readOnly ? L(S_MCP_RO) : L(S_MCP_RW);
@@ -2822,6 +3113,89 @@ static void drawWaitDialog()
     }
 }
 
+static void presetApply(int idx);
+
+// 3.5：一键套餐弹框
+static void drawPresetDialog()
+{
+    if (!g_presetDialog) return;
+    blendRect(0, 0, SCR_W, SCR_H, C_BLACK, 205);
+    const int pw = 980;
+    const int rowH = 112, rowGap = 10;
+    int rows = kPresetCount;
+    int ph = 110 + rows * (rowH + rowGap) - rowGap + 40;
+    int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2;
+    if (y < 12) y = 12;
+    drawPanelBg(x, y, pw, ph, C_ACCENT);
+    drawT(x + 36, y + 24, L(S_PRESET_TITLE), C_HEAD, true);
+
+    int cy = y + 84;
+    for (int i = 0; i < rows; i++) {
+        const Preset& p = kPresets[i];
+        bool sel = (i == g_presetSel);
+        roundRectBlend(x + 30, cy, pw - 60, rowH, 14, sel ? C_PANEL2 : C_PANEL, sel ? 230 : 200);
+        roundRectOutline(x + 30, cy, pw - 60, rowH, 14, sel ? C_ACCENT : C_LINE, sel ? 2 : 1);
+        drawBadge(x + 46, cy + 22, 56, (p.id && p.id[0]) ? "◆" : "P", sel ? C_ACCENT_D : C_PANEL3);
+        drawT(x + 118, cy + 10, p.name[g_lang], C_HEAD, true);
+        // 统计该套餐待安装数量（已安装的不计）
+        std::vector<bool> installed((size_t)kDbCount, false);
+        for (size_t k = 0; k < g_inst.size(); k++) if (g_inst[k].db >= 0 && g_inst[k].db < kDbCount) installed[g_inst[k].db] = true;
+        std::vector<int> plan = presetPlan(i, installed);
+        char cnt[64];
+        snprintf(cnt, sizeof(cnt), L(S_PRESET_STAT), (int)plan.size(), (int)presetResolveKeys(p.keys).size());
+        int cw = textW(cnt);
+        drawT(x + pw - 46 - cw, cy + 14, cnt, plan.empty() ? C_DIM : C_ACCENT);
+        drawFit(x + 118, cy + 46, pw - 160, p.desc[g_lang], C_TEXT);
+        std::string pl;
+        if (plan.empty()) pl = L(S_PRESET_NONE);
+        else {
+            pl = std::string(L(S_PRESET_DEPS)) + ": ";
+            for (size_t k = 0; k < plan.size() && k < 6; k++) {
+                if (k) pl += ", ";
+                pl += kDb[plan[k]].name ? kDb[plan[k]].name : "?";
+            }
+            if (plan.size() > 6) pl += " …";
+        }
+        drawFit(x + 118, cy + 78, pw - 160, pl, C_DIM);
+        addHot(x + 30, cy, pw - 60, rowH, HOT_PRESET_ROW, i);
+        cy += rowH + rowGap;
+    }
+}
+
+// 3.5：固件变化体检弹框
+static void drawFwCheckDialog()
+{
+    if (!g_fwDialog) return;
+    blendRect(0, 0, SCR_W, SCR_H, C_BLACK, 205);
+    const int pw = 940;
+    int n = (int)g_fwChkLines.size();
+    int ph = 170 + (n + 2) * 34 + 70;
+    if (ph > 640) ph = 640;
+    int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2;
+    if (y < 10) y = 10;
+    drawPanelBg(x, y, pw, ph, C_WARN);
+    drawT(x + 36, y + 24, L(S_FWCHK_TITLE), C_HEAD, true);
+    std::string sub = g_fwOld + "  →  " + g_fw;
+    drawT(x + pw - 36 - textW(sub), y + 28, sub, C_WARN, true);
+    int cy = y + 82;
+    drawFit(x + 36, cy, pw - 72, L(S_FWCHK_HEAD), C_TEXT);
+    cy += 40;
+    if (n == 0) {
+        drawT(x + 36, cy, L(S_FWCHK_EMPTY), C_ACCENT, true);
+    } else {
+        for (int i = 0; i < n && cy + 28 < y + ph - 70; i++) {
+            drawFit(x + 36, cy, pw - 72, "· " + g_fwChkLines[i], C_WARN);
+            cy += 34;
+        }
+    }
+    int bh = 50, bw = 320;
+    int bx = x + pw - 36 - bw, by = y + ph - 68;
+    roundRect(bx, by, bw, bh, 14, C_ACCENT);
+    drawT(bx + 22, by + 11, "A", C_HEAD, true);
+    drawT(bx + 56, by + 11, L(S_FWCHK_OK), C_HEAD, true);
+    addHot(x, y, pw, ph, HOT_FWCHK_OK, 0);
+}
+
 static void drawFooter()
 {
     int y = SCR_H - FOOT_H;
@@ -2850,6 +3224,18 @@ static void drawFooter()
                       : (g_lang == LNG_EN) ? "←→ select   A confirm   B cancel"
                                            : "←→ выбор   A подтвердить   B отмена";
         drawT((SCR_W - textW(t)) / 2, y + 14, t, C_DIM);
+        return;
+    }
+    if (g_presetDialog) {
+        const char* t = L(S_PRESET_HINT);
+        drawT((SCR_W - textW(t)) / 2, y + 14, t, C_DIM);
+        return;
+    }
+    if (g_fwDialog) {
+        HintSpec hs[2]; int n = 0;
+        hs[n++] = { "A", L(S_FWCHK_OK), HOT_FWCHK_OK, 0 };
+        hs[n++] = { "B", L(S_BACK), HOT_FWCHK_OK, 0 };
+        drawKeyHints(hs, n, y + 12);
         return;
     }
 
@@ -2909,6 +3295,8 @@ static void drawFooter()
     else if (g_tab == TAB_DIAG) leftHint = L(S_HINT_DIAG);
     else if (g_tab == TAB_MCP) leftHint = L(S_MCP_HINT);
     else if (g_tab == TAB_ABOUT) leftHint = L(S_HINT_ABOUT);
+    else if (g_tab == TAB_REC) leftHint = L(S_HINT_REC);
+    else if (g_tab == TAB_INST) leftHint = L(S_HINT_INST);
     drawT(28, y + 14, leftHint, C_DIM);
 
     const char* ex = (g_lang == LNG_ZH) ? "退出" : (g_lang == LNG_EN) ? "exit" : "выход";
@@ -3085,11 +3473,61 @@ static void drawInstalled()
 }
 
 // ------------------------------------------------------------------ 页：推荐
+static const char* recFilterLabel()
+{
+    switch (g_recFilter) {
+    case REC_FILTER_OK:      return L(S_FILTER_OK);
+    case REC_FILTER_INST:    return L(S_FILTER_INST);
+    case REC_FILTER_UPD:     return L(S_FILTER_UPD);
+    case REC_FILTER_NOTINST: return L(S_FILTER_NOTINST);
+    default:                 return L(S_FILTER_ALL);
+    }
+}
+
+// 3.5：推荐页顶部筛选/搜索条（返回占用高度）
+static int drawRecFilterBar(int x, int y, int w)
+{
+    const int barH = 46;
+    int bw = w - 18;
+    roundRect(x, y, bw, 42, 12, C_PANEL);
+    roundRectOutline(x, y, bw, 42, 12, C_LINE, 1);
+
+    std::string f = std::string(L(S_FILTER)) + ": " + recFilterLabel();
+    int fw = pillWidth(f.c_str());
+    drawPill(x + 6, y + 3, f.c_str(), g_recFilter == REC_FILTER_ALL ? C_TEXT : C_ACCENT);
+    addHot(x + 6, y + 3, fw, 36, HOT_REC_FILTER, 0);
+
+    int sx = x + 6 + fw + 8;
+    std::string q = g_recQuery.empty() ? std::string(L(S_SEARCH)) : (std::string(L(S_SEARCH)) + ": " + g_recQuery);
+    int avail = x + bw - 8 - sx - 96;
+    int maxChars = 26;
+    if ((int)q.size() > maxChars) q = q.substr(0, maxChars) + "…";
+    int qw = textW(q) + 24;
+    if (qw > avail) qw = avail;
+    if (qw < 60) qw = 60;
+    roundRect(sx, y + 3, qw, 36, 18, C_PANEL2);
+    roundRectOutline(sx, y + 3, qw, 36, 18, g_recQuery.empty() ? C_DIM : C_WARN, 1);
+    drawFit(sx + 12, y + 6, qw - 24, q, g_recQuery.empty() ? C_DIM : C_WARN);
+    addHot(sx, y + 3, qw, 36, HOT_REC_SEARCH, 0);
+
+    char cnt[48];
+    snprintf(cnt, sizeof(cnt), "%d/%d", (int)g_rec.size(), kDbCount);
+    int cw = textW(cnt);
+    drawT(x + bw - 12 - cw, y + 9, cnt, C_DIM);
+    return barH;
+}
+
 static void drawRecommend()
 {
     int x, y, w, h;
     listArea(x, y, w, h);
-    if (g_rec.empty()) { drawEmptyState(x, y, w, h); return; }
+    int barH = drawRecFilterBar(x, y, w);
+    y += barH; h -= barH;
+    if (g_rec.empty()) {
+        const char* t = L(S_NO_RESULT);
+        drawT(x + 24, y + 40, t, C_DIM);
+        return;
+    }
     int vis = visibleRows(h);
     int total = (int)g_rec.size();
     clampScroll(1, total, vis);
@@ -3492,6 +3930,14 @@ static void drawAbout()
     }
     drawFit(innerX, cy, innerW, L(S_NET_CONFIG_PATH), C_DIM);
     cy += 28;
+    {
+        char capb[192];
+        snprintf(capb, sizeof(capb), "github_token: %s  ·  API: %s  ·  %s: %llu MB",
+                 ns.hasToken ? "on" : "off", ns.rateLimited ? "rate-limited" : "ok",
+                 L(S_CAP_LINE), (unsigned long long)(backupCapBytes() / 1048576ULL));
+        drawFit(innerX, cy, innerW, capb, ns.rateLimited ? C_WARN : C_DIM);
+        cy += 28;
+    }
 
     char b[256];
     snprintf(b, sizeof(b), "%s  %s     %s  %d     %s  %s",
@@ -4133,6 +4579,8 @@ static void renderFrame()
     drawJobDialog();
     if (g_umsDialog) drawUmsDialog();
     if (g_waitDialog) drawWaitDialog();
+    if (g_presetDialog) drawPresetDialog();
+    if (g_fwDialog) drawFwCheckDialog();
     drawFooter();
     drawToast();
 }
@@ -4480,6 +4928,54 @@ static void activate()
     }
 }
 
+// 3.5：推荐页筛选循环 + 系统键盘搜索 + 套餐弹框
+static void recFilterCycle()
+{
+    g_recFilter = (g_recFilter + 1) % REC_FILTER_COUNT;
+    g_sel[TAB_REC] = 0;
+    g_scroll[TAB_REC] = 0;
+    rebuildRecView();
+    toast(std::string(L(S_FILTER)) + ": " + recFilterLabel() + "  (" + std::to_string((int)g_rec.size()) + ")");
+}
+
+static void recOpenSearch()
+{
+#ifdef __SWITCH__
+    SwkbdConfig kbd;
+    if (R_SUCCEEDED(swkbdCreate(&kbd, 0))) {
+        swkbdConfigMakePresetDefault(&kbd);
+        swkbdConfigSetHeaderText(&kbd, L(S_SEARCH));
+        swkbdConfigSetGuideText(&kbd, L(S_SEARCH_HINT));
+        if (!g_recQuery.empty()) swkbdConfigSetInitialText(&kbd, g_recQuery.c_str());
+        char buf[128];
+        memset(buf, 0, sizeof(buf));
+        Result rc = swkbdShow(&kbd, buf, sizeof(buf));
+        swkbdClose(&kbd);
+        if (R_SUCCEEDED(rc)) {
+            g_recQuery = buf;
+            g_sel[TAB_REC] = 0;
+            g_scroll[TAB_REC] = 0;
+            rebuildRecView();
+            toast(g_recQuery.empty() ? std::string(L(S_SEARCH_CLEAR)) : (std::string(L(S_SEARCH)) + ": " + g_recQuery));
+        }
+    }
+#else
+    toast(L(S_SEARCH_HINT));
+#endif
+}
+
+static void presetOpen()
+{
+    g_presetDialog = true;
+    g_presetSel = 0;
+    g_detailKind = 0;
+    g_confirmReboot = false;
+    g_umsDialog = false;
+    g_compatConfirm = false;
+    g_waitDialog = false;
+    g_fwDialog = false;
+}
+
 static void handleHot(const Hot& h)
 {
     switch (h.act) {
@@ -4505,6 +5001,7 @@ static void handleHot(const Hot& h)
         break;
     case HOT_LANG:
         g_lang = (g_lang + 1) % LNG_COUNT;
+        rebuildRecView();
         break;
     case HOT_EXIT:
         g_quit = true;
@@ -4604,6 +5101,18 @@ static void handleHot(const Hot& h)
     case HOT_WAIT_ROW:
         if (h.arg >= 0 && h.arg < (int)g_waitPool.size()) g_waitSel = h.arg;
         break;
+    case HOT_REC_FILTER: recFilterCycle(); break;
+    case HOT_REC_SEARCH: recOpenSearch(); break;
+    case HOT_REC_CLEAR:
+        g_recQuery.clear();
+        g_sel[TAB_REC] = 0;
+        g_scroll[TAB_REC] = 0;
+        rebuildRecView();
+        toast(L(S_SEARCH_CLEAR));
+        break;
+    case HOT_PRESET_ROW: presetApply(h.arg); break;
+    case HOT_PRESET_CLOSE: g_presetDialog = false; break;
+    case HOT_FWCHK_OK: g_fwDialog = false; break;
     default: break;
     }
 }
@@ -4638,6 +5147,10 @@ static void handleTouch()
                 if (h.act != HOT_CONFIRM_NO && h.act != HOT_CONFIRM_YES && h.act != HOT_BACK) continue;
             } else if (g_waitDialog) {
                 if (h.act != HOT_WAIT_CLOSE && h.act != HOT_WAIT_DEL && h.act != HOT_WAIT_ROW) continue;
+            } else if (g_presetDialog) {
+                if (h.act != HOT_PRESET_ROW && h.act != HOT_PRESET_CLOSE) continue;
+            } else if (g_fwDialog) {
+                if (h.act != HOT_FWCHK_OK) continue;
             } else if (g_detailKind) {
                 if (!isDetailHot(h.act)) continue;
             }
@@ -4647,7 +5160,8 @@ static void handleTouch()
                 break;
             }
         }
-        if (!handled && !g_umsDialog && !g_jobDialog && !g_compatConfirm && !g_confirmReboot && !g_waitDialog && g_detailKind && g_panelH > 0) {
+        if (!handled && !g_umsDialog && !g_jobDialog && !g_compatConfirm && !g_confirmReboot && !g_waitDialog &&
+            !g_presetDialog && !g_fwDialog && g_detailKind && g_panelH > 0) {
             // 点详情面板内部不关闭；点面板外关闭
             bool inside = tx >= g_panelX && tx <= g_panelX + g_panelW &&
                           ty >= g_panelY && ty <= g_panelY + g_panelH;
@@ -4691,6 +5205,8 @@ int main(int argc, char** argv)
 
     loadVerCache();   // 上次在线检测到的最新版本（离线兜底），随后后台实时刷新
     scanCard();
+    pruneStorage();          // 3.5：回收站 + 备份 超过 backup_cap_mb（默认 1 GB）自动清理最旧条目
+    fwCheckupOnStartup();    // 3.5：固件号相对上次运行有变化 → 弹出适配体检报告
     startUpdThread();
 
     int holdDir = 0;
@@ -4703,12 +5219,15 @@ int main(int argc, char** argv)
 
         pollJob();
         pollUpdates();
-        // 空闲时自动刷新在线版本：启动已触发一次，之后缓存超过 30 分钟自动再刷；失败 5 分钟退避
+        // 空闲时自动刷新在线版本：启动已触发一次，之后缓存超过 6 小时自动再刷（3.5：配合 ETag 304，保护 API 配额）；
+        // 失败 5 分钟退避，撞限流则 15 分钟退避
+        long long updInterval = netRateLimited() ? 3600 : 21600;
+        long long updBackoff  = netRateLimited() ? 900 : 300;
         if (!g_updRunning.load() && !jobIsActive() &&
             (g_tab == TAB_INST || g_tab == TAB_REC) &&
             g_detailKind == 0 && !g_waitDialog &&
-            (g_lastUpdAt == 0 || epochNow() - g_lastUpdAt > 1800) &&
-            (g_updAttemptAt == 0 || epochNow() - g_updAttemptAt > 300)) {
+            (g_lastUpdAt == 0 || epochNow() - g_lastUpdAt > updInterval) &&
+            (g_updAttemptAt == 0 || epochNow() - g_updAttemptAt > updBackoff)) {
             startUpdThread();
         }
 
@@ -4767,6 +5286,17 @@ int main(int argc, char** argv)
                 if (g_confirmSel == 0) g_confirmReboot = false;
                 else doRebootConfirmed();
             }
+        } else if (g_presetDialog) {
+            if (dn & HidNpadButton_Plus) { g_quit = true; break; }
+            if (dn & (HidNpadButton_B | HidNpadButton_Minus)) g_presetDialog = false;
+            else {
+                if (dn & (HidNpadButton_Up | HidNpadButton_StickLUp)) g_presetSel = (g_presetSel + kPresetCount - 1) % kPresetCount;
+                if (dn & (HidNpadButton_Down | HidNpadButton_StickLDown)) g_presetSel = (g_presetSel + 1) % kPresetCount;
+                if (dn & HidNpadButton_A) presetApply(g_presetSel);
+            }
+        } else if (g_fwDialog) {
+            if (dn & HidNpadButton_Plus) { g_quit = true; break; }
+            if (dn & (HidNpadButton_A | HidNpadButton_B)) g_fwDialog = false;
         } else if (g_waitDialog) {
             if (dn & HidNpadButton_Plus) { g_quit = true; break; }
             if (dn & (HidNpadButton_B | HidNpadButton_Minus)) g_waitDialog = false;
@@ -4803,6 +5333,7 @@ int main(int argc, char** argv)
                     startFix(g_diag[g_detailIdx].fix);
             } else if (dn & HidNpadButton_Y) {
                 g_lang = (g_lang + 1) % LNG_COUNT;
+                rebuildRecView();
             } else if (g_detailKind == 3 && !g_crash.empty()) {
                 if (dn & (HidNpadButton_Left | HidNpadButton_L)) {
                     g_detailIdx = (g_detailIdx + (int)g_crash.size() - 1) % (int)g_crash.size();
@@ -4816,8 +5347,12 @@ int main(int argc, char** argv)
             if (dn & HidNpadButton_Minus) { openWaitDialog(); }
             if (dn & HidNpadButton_Y) {
                 if (g_tab == TAB_DIAG) exportFixTxt();
-                else g_lang = (g_lang + 1) % LNG_COUNT;
+                else if (g_tab == TAB_REC) recFilterCycle();          // 3.5：推荐页筛选
+                else if (g_tab == TAB_INST) updateAllInstalled();     // 3.5：一键全部更新
+                else { g_lang = (g_lang + 1) % LNG_COUNT; rebuildRecView(); }
             }
+            if (dn & HidNpadButton_ZR) { if (g_tab == TAB_REC) recOpenSearch(); }
+            if (dn & HidNpadButton_ZL) { if (g_tab == TAB_REC) presetOpen(); }
 
             if (dn & (HidNpadButton_Right | HidNpadButton_R)) { g_tab = (g_tab + 1) % TAB_COUNT; holdDir = 0; }
             if (dn & (HidNpadButton_Left | HidNpadButton_L)) { g_tab = (g_tab + TAB_COUNT - 1) % TAB_COUNT; holdDir = 0; }
