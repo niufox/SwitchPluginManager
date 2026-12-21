@@ -5300,8 +5300,10 @@ int main(int argc, char** argv)
             doRebootConfirmed();
         }
         {
+            // MCP 快照每 5 秒刷新一次即可（原来每 45 帧≈0.75 秒就重跑一遍诊断并生成两份长文本，
+            // 开着 MCP 时明显拖帧）
             static int mcpTick = 0;
-            if (mcpIsRunning() && (mcpTick++ % 45) == 0) {
+            if (mcpIsRunning() && (mcpTick++ % 300) == 0) {
                 if (!g_diagDone) runDiag();
                 mcpSetSystem(g_fw, "Nintendo Switch (generic)");
                 mcpUpdateSnapshot(buildDiagText(), fixTxtContent());
