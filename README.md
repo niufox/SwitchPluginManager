@@ -9,7 +9,7 @@
 一个纯 libnx C++ 编写的 Nintendo Switch 自制插件管家：管理已安装插件/覆盖菜单/工具与系统模块，在线检查与安装推荐插件，重启引导到 hekate，提供 CFW 诊断、一键修复与 fix.txt 导出，还内置局域网 MCP 服务器让 AI 客户端直接读写 SD 卡。
 
 - 更新地址 / Releases：<https://github.com/niufox/SwitchPluginManager/releases>
-- 当前版本：**v3.5.1**（MIT License）
+- 当前版本：**v3.5.2**（MIT License）
 
 ![已安装](docs/screenshots/zh/01-installed.png)
 ![后台下载](docs/screenshots/zh/05-job-bar.png)
