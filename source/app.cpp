@@ -577,14 +577,20 @@ static void removeAll(const std::string& p)
     }
 }
 
+// 进程内缓存一次（config.ini 手改后本就需要重启生效，避免关于页每帧读盘）
 static unsigned long long backupCapBytes()
 {
+    static bool loaded = false;
+    static unsigned long long bytes = 1024ULL * 1024ULL * 1024ULL;
+    if (loaded) return bytes;
+    loaded = true;
     std::string cfg = readFileSmall(std::string("sdmc:") + "/switch/PluginManager/config.ini", 65536);
     std::string v = iniValue(cfg, "backup_cap_mb");
     long mb = v.empty() ? 1024 : atol(v.c_str());
     if (mb <= 0) mb = 1024;
     if (mb > 65536) mb = 65536;
-    return (unsigned long long)mb * 1024ULL * 1024ULL;
+    bytes = (unsigned long long)mb * 1024ULL * 1024ULL;
+    return bytes;
 }
 
 // 超过 backup_cap_mb（默认 1024 MB）时，按修改时间从旧到新删除 trash/ 与 backup/ 下的条目
@@ -660,10 +666,7 @@ static bool endsWith(const std::string& s, const std::string& suf)
 
 static std::string fmtKB(unsigned long long b)
 {
-    char t[64];
-    if (b < 1024ULL * 1024ULL) snprintf(t, sizeof(t), "%llu KB", b / 1024ULL);
-    else snprintf(t, sizeof(t), "%.1f MB", (double)b / 1048576.0);
-    return std::string(t);
+    return coreFmtSize(b);   // 3.5：与宿主单测共用一份实现
 }
 
 // ------------------------------------------------------------------ 数据模型
@@ -2256,6 +2259,7 @@ static void presetApply(int idx)
 // 3.5：一键全部更新——已安装页按 Y，把所有可更新插件排进等待池
 static void updateAllInstalled()
 {
+    if (g_updRunning.load()) { toast(L(S_CHECKING)); return; }   // 检查未完成时别误报「已是最新」
     std::vector<int> targets;
     for (size_t i = 0; i < g_inst.size(); i++) {
         const Item& it = g_inst[i];
@@ -2809,12 +2813,6 @@ static void drawHeader()
 
     drawT(96, 14, L(S_APP), C_HEAD, true);
     drawT(98, 54, L(S_SUB), C_DIM);
-    if (g_updRunning.load()) {
-        char ub[128];
-        snprintf(ub, sizeof(ub), "%s  %d/%d", L(S_UPD_AUTO), g_updDoneCnt.load(), g_updTotalCnt.load());
-        drawT(360, 18, ub, C_ACCENT);
-    }
-
     char b[96];
     snprintf(b, sizeof(b), "%s %s", L(S_FW), g_fw.c_str());
     int w1 = pillWidth(b);
@@ -2822,6 +2820,15 @@ static void drawHeader()
     roundRectBlend(x, 28, w1, 40, 20, C_PANEL, 200);
     roundRectOutline(x, 28, w1, 40, 20, C_LINE, 1);
     drawT(x + 12, 32, b, C_TEXT);
+
+    // 更新进度：右对齐到固件 pill 左边（原来固定 x=360 会压住标题）
+    if (g_updRunning.load()) {
+        char ub[128];
+        snprintf(ub, sizeof(ub), "%s  %d/%d", L(S_UPD_AUTO), g_updDoneCnt.load(), g_updTotalCnt.load());
+        int uw = textW(ub);
+        int ux = x - 20 - uw;
+        if (ux > 380) drawT(ux, 34, ub, C_ACCENT);
+    }
 
     const char* langName = (g_lang == LNG_ZH) ? "中文" : (g_lang == LNG_EN) ? "EN" : "RU";
     int w2 = pillWidth(langName);
@@ -3128,7 +3135,18 @@ static void drawPresetDialog()
     if (y < 12) y = 12;
     drawPanelBg(x, y, pw, ph, C_ACCENT);
     drawT(x + 36, y + 24, L(S_PRESET_TITLE), C_HEAD, true);
+    // 右上角关闭（触摸用户此前只能靠 B 键）
+    {
+        int bx = x + pw - 56, by = y + 18;
+        roundRect(bx, by, 36, 36, 12, C_PANEL3);
+        roundRectOutline(bx, by, 36, 36, 12, C_LINE, 1);
+        drawT(bx + (36 - textW("X")) / 2, by + (36 - FONT_ASCENT) / 2, "X", C_DIM);
+        addHot(bx, by, 36, 36, HOT_PRESET_CLOSE, 0);
+    }
 
+    // 已安装快照每帧只算一次（原来在 4 个套餐的循环里各算一遍）
+    std::vector<bool> installed;
+    buildInstalledSnapshot(&installed);
     int cy = y + 84;
     for (int i = 0; i < rows; i++) {
         const Preset& p = kPresets[i];
@@ -3138,11 +3156,13 @@ static void drawPresetDialog()
         drawBadge(x + 46, cy + 22, 56, (p.id && p.id[0]) ? "◆" : "P", sel ? C_ACCENT_D : C_PANEL3);
         drawT(x + 118, cy + 10, p.name[g_lang], C_HEAD, true);
         // 统计该套餐待安装数量（已安装的不计）
-        std::vector<bool> installed((size_t)kDbCount, false);
-        for (size_t k = 0; k < g_inst.size(); k++) if (g_inst[k].db >= 0 && g_inst[k].db < kDbCount) installed[g_inst[k].db] = true;
         std::vector<int> plan = presetPlan(i, installed);
-        char cnt[64];
-        snprintf(cnt, sizeof(cnt), L(S_PRESET_STAT), (int)plan.size(), (int)presetResolveKeys(p.keys).size());
+        // "待装 N · 共 M"：三语模板都含两个 %d，这里一次性安全格式化
+        // 三语模板都含两个 %d，但仍先校验再格式化，避免 -Wformat-security 与坏模板
+        char cnt[96];
+        const char* fmt = L(S_PRESET_STAT);
+        if (fmt && strchr(fmt, '%')) snprintf(cnt, sizeof(cnt), fmt, (int)plan.size(), (int)presetResolveKeys(p.keys).size());
+        else snprintf(cnt, sizeof(cnt), "%s", fmt ? fmt : "");
         int cw = textW(cnt);
         drawT(x + pw - 46 - cw, cy + 14, cnt, plan.empty() ? C_DIM : C_ACCENT);
         drawFit(x + 118, cy + 46, pw - 160, p.desc[g_lang], C_TEXT);
@@ -3256,7 +3276,7 @@ static void drawFooter()
         return;
     }
     if (g_detailKind == 2) {
-        HintSpec hs[3]; int n = 0;
+        HintSpec hs[4]; int n = 0;
         hs[n++] = { "B", L(S_BACK), HOT_BACK, 0 };
         if (g_detailIdx >= 0 && g_detailIdx < (int)g_rec.size()) {
             int di = g_rec[g_detailIdx];
@@ -3286,6 +3306,7 @@ static void drawFooter()
             hs[n++] = { "A", L(S_CRASH_VIEW), HOT_CRASH_VIEW, 0 };
         if (g_detailIdx >= 0 && g_detailIdx < (int)g_diag.size() && g_diag[g_detailIdx].fix != FIX_NONE)
             hs[n++] = { "X", L(S_FIX_HINT), HOT_DIAG_FIX, 0 };
+        hs[n++] = { "Y", L(S_FIXTXT_EXPORT), HOT_EXPORT_FIX, 0 };
         drawKeyHints(hs, n, y + 12);
         return;
     }
@@ -3484,6 +3505,35 @@ static const char* recFilterLabel()
     }
 }
 
+// 3.5：按 UTF-8 字符边界截断（按字节 substr 会把中文切成半个字，字库查不到就显示空白/方块）
+static std::string utf8Trunc(const std::string& s, int maxBytes)
+{
+    if (maxBytes >= (int)s.size()) return s;
+    if (maxBytes <= 0) return std::string();
+    int cut = maxBytes;
+    while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) cut--;   // 回退到字符起始字节
+    return s.substr(0, cut);   // cut 可能为 0：宁可显示空/省略号，也不显示半个汉字
+}
+
+// 3.5：按像素宽度截断（逐个 UTF-8 字符累加，放不下就换成省略号）
+static std::string fitStrEllipsis(const std::string& s, int maxW, const char* ellip)
+{
+    if (textW(s) <= maxW) return s;
+    int ew = textW(ellip);
+    std::string acc;
+    const char* p = s.c_str();
+    while (*p) {
+        unsigned char c = (unsigned char)*p;
+        int n = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 1;
+        std::string one(p, (size_t)n);
+        if (textW(acc + one) + ew > maxW) break;
+        acc += one;
+        p += n;
+    }
+    if (acc.empty()) return std::string(ellip);
+    return acc + ellip;
+}
+
 // 3.5：推荐页顶部筛选/搜索条（返回占用高度）
 static int drawRecFilterBar(int x, int y, int w)
 {
@@ -3500,8 +3550,9 @@ static int drawRecFilterBar(int x, int y, int w)
     int sx = x + 6 + fw + 8;
     std::string q = g_recQuery.empty() ? std::string(L(S_SEARCH)) : (std::string(L(S_SEARCH)) + ": " + g_recQuery);
     int avail = x + bw - 8 - sx - 96;
-    int maxChars = 26;
-    if ((int)q.size() > maxChars) q = q.substr(0, maxChars) + "…";
+    if (avail < 60) avail = 60;
+    int clearW = g_recQuery.empty() ? 0 : 30;
+    q = fitStrEllipsis(q, avail - 24 - clearW, "…");
     int qw = textW(q) + 24;
     if (qw > avail) qw = avail;
     if (qw < 60) qw = 60;
@@ -3509,6 +3560,13 @@ static int drawRecFilterBar(int x, int y, int w)
     roundRectOutline(sx, y + 3, qw, 36, 18, g_recQuery.empty() ? C_DIM : C_WARN, 1);
     drawFit(sx + 12, y + 6, qw - 24, q, g_recQuery.empty() ? C_DIM : C_WARN);
     addHot(sx, y + 3, qw, 36, HOT_REC_SEARCH, 0);
+    if (clearW) {
+        int cx = sx + qw + 4;
+        roundRect(cx, y + 3, 26, 36, 13, C_PANEL3);
+        roundRectOutline(cx, y + 3, 26, 36, 13, C_WARN, 1);
+        drawT(cx + (26 - textW("X")) / 2, y + (36 - FONT_ASCENT) / 2 + 1, "X", C_WARN);
+        addHot(cx, y + 3, 26, 36, HOT_REC_CLEAR, 0);
+    }
 
     char cnt[48];
     snprintf(cnt, sizeof(cnt), "%d/%d", (int)g_rec.size(), kDbCount);
@@ -4947,12 +5005,13 @@ static void recOpenSearch()
         swkbdConfigSetHeaderText(&kbd, L(S_SEARCH));
         swkbdConfigSetGuideText(&kbd, L(S_SEARCH_HINT));
         if (!g_recQuery.empty()) swkbdConfigSetInitialText(&kbd, g_recQuery.c_str());
-        char buf[128];
+        swkbdConfigSetStringLenMax(&kbd, 48);   // 与 buffer 容量匹配，避免超长输入被截断
+        char buf[256];
         memset(buf, 0, sizeof(buf));
         Result rc = swkbdShow(&kbd, buf, sizeof(buf));
         swkbdClose(&kbd);
         if (R_SUCCEEDED(rc)) {
-            g_recQuery = buf;
+            g_recQuery = utf8Trunc(buf, 144);
             g_sel[TAB_REC] = 0;
             g_scroll[TAB_REC] = 0;
             rebuildRecView();
@@ -5120,7 +5179,8 @@ static void handleHot(const Hot& h)
 static bool isDetailHot(int act)
 {
     return act == HOT_BACK || act == HOT_INSTALL || act == HOT_TOGGLE || act == HOT_EXPORT ||
-           act == HOT_CRASH_VIEW || act == HOT_CLEAN_CACHE || act == HOT_DIAG_FIX;
+           act == HOT_CRASH_VIEW || act == HOT_CLEAN_CACHE || act == HOT_DIAG_FIX ||
+           act == HOT_EXPORT_FIX;
 }
 
 static void handleTouch()
@@ -5159,6 +5219,13 @@ static void handleTouch()
                 handled = true;
                 break;
             }
+        }
+        if (!handled && (g_presetDialog || g_waitDialog || g_fwDialog)) {
+            // 点遮罩空白处关闭非危险弹框（安装/卸载确认框保持显式选择，防误触）
+            g_presetDialog = false;
+            g_waitDialog = false;
+            g_fwDialog = false;
+            handled = true;
         }
         if (!handled && !g_umsDialog && !g_jobDialog && !g_compatConfirm && !g_confirmReboot && !g_waitDialog &&
             !g_presetDialog && !g_fwDialog && g_detailKind && g_panelH > 0) {
@@ -5220,15 +5287,13 @@ int main(int argc, char** argv)
         pollJob();
         pollUpdates();
         // 空闲时自动刷新在线版本：启动已触发一次，之后缓存超过 6 小时自动再刷（3.5：配合 ETag 304，保护 API 配额）；
-        // 失败 5 分钟退避，撞限流则 15 分钟退避
-        long long updInterval = netRateLimited() ? 3600 : 21600;
-        long long updBackoff  = netRateLimited() ? 900 : 300;
-        if (!g_updRunning.load() && !jobIsActive() &&
-            (g_tab == TAB_INST || g_tab == TAB_REC) &&
-            g_detailKind == 0 && !g_waitDialog &&
-            (g_lastUpdAt == 0 || epochNow() - g_lastUpdAt > updInterval) &&
-            (g_updAttemptAt == 0 || epochNow() - g_updAttemptAt > updBackoff)) {
-            startUpdThread();
+        // 失败 5 分钟退避，撞限流则 1 小时 / 15 分钟退避。判定逻辑在 core.cpp，与宿主单测共用一份实现
+        {
+            bool idleOk = !g_updRunning.load() && !jobIsActive() &&
+                          (g_tab == TAB_INST || g_tab == TAB_REC) &&
+                          g_detailKind == 0 && !g_waitDialog;
+            if (coreShouldAutoRefresh(epochNow(), g_lastUpdAt, g_updAttemptAt, netRateLimited(), idleOk))
+                startUpdThread();
         }
 
         if (mcpTakeRebootRequest()) {
@@ -5332,8 +5397,8 @@ int main(int argc, char** argv)
                          g_diag[g_detailIdx].fix != FIX_NONE)
                     startFix(g_diag[g_detailIdx].fix);
             } else if (dn & HidNpadButton_Y) {
-                g_lang = (g_lang + 1) % LNG_COUNT;
-                rebuildRecView();
+                if (g_detailKind == 4) exportFixTxt();   // 与底部「Y 导出 fix.txt」提示保持一致
+                else { g_lang = (g_lang + 1) % LNG_COUNT; rebuildRecView(); }
             } else if (g_detailKind == 3 && !g_crash.empty()) {
                 if (dn & (HidNpadButton_Left | HidNpadButton_L)) {
                     g_detailIdx = (g_detailIdx + (int)g_crash.size() - 1) % (int)g_crash.size();

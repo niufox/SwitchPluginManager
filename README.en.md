@@ -9,7 +9,7 @@
 A Nintendo Switch homebrew plugin manager written in pure libnx C++: manage installed plugins / overlays / tools and sysmodules, check and install recommended plugins online, reboot into hekate, and run CFW diagnostics with one-key fixes and fix.txt export, plus a built-in LAN MCP server that lets AI clients read and write the SD card.
 
 - Releases / updates: <https://github.com/niufox/SwitchPluginManager/releases>
-- Current version: **v3.5.0** (MIT License)
+- Current version: **v3.5.1** (MIT License)
 
 ![Installed](docs/screenshots/en/01-installed.png)
 ![Job dialog](docs/screenshots/en/05-job-dialog.png)

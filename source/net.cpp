@@ -17,7 +17,7 @@
 static bool g_inited = false;
 static bool g_ok     = false;
 
-static const char* kUA = "PluginManager-Switch/3.5";
+static const char* kUA = "PluginManager-Switch/3.5.1";
 
 // 2026-12-20 本机 curl 实测可用的公开镜像（详见 README「国内网络说明」）：
 //   gh-proxy.com / gh-proxy.org / gh.ddlc.top / ghproxy.net
@@ -174,11 +174,13 @@ static bool setConfigValue(const std::string& path, const std::string& key, cons
     std::string tmp = path + ".pmtmp";
     FILE* o = fopen(tmp.c_str(), "wb");
     if (!o) return false;
-    fwrite(out.data(), 1, out.size(), o);
-    bool ok = fflush(o) == 0 && fclose(o) == 0;
-    if (!ok) return false;
-    remove(path.c_str());
-    return rename(tmp.c_str(), path.c_str()) == 0;
+    size_t wr = fwrite(out.data(), 1, out.size(), o);
+    bool ok = (wr == out.size()) && fflush(o) == 0 && fclose(o) == 0;
+    if (!ok) { remove(tmp.c_str()); return false; }
+    // POSIX rename 会原子覆盖目标：先删原文件再 rename 一旦失败会丢配置，这里直接覆盖
+    if (rename(tmp.c_str(), path.c_str()) == 0) return true;
+    remove(tmp.c_str());
+    return false;
 }
 
 static void addMirror(std::vector<MirrorDef>& list, const std::string& prefixIn, bool apiCap, const std::string& nameIn)
@@ -208,7 +210,9 @@ static void loadConfigOnce()
 
     std::string dir = g_root + "/switch/PluginManager";
     std::string path = dir + "/config.ini";
+    std::string mcpToken;
     bool mcpTokenSeen = false;
+    bool hasTokenKey = false; // config.ini 里已有 github_token 行（= 新版配置）
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) {
         // 首次运行：生成带注释的默认配置（不覆盖已有文件）
@@ -244,8 +248,8 @@ static void loadConfigOnce()
             std::string val = trim(line.substr(eq + 1));
             if (key == "mirrors") g_mirrorsEnabled = !(val == "0" || lowerStr(val) == "false" || lowerStr(val) == "off");
             else if (key == "direct_first") g_directFirst = !(val == "0" || lowerStr(val) == "false" || lowerStr(val) == "off");
-            else if (key == "github_token") g_ghToken = val;
-            else if (key == "mcp_token") mcpTokenSeen = true;
+            else if (key == "github_token") { g_ghToken = val; hasTokenKey = true; }
+            else if (key == "mcp_token") { mcpToken = val; mcpTokenSeen = true; }
             else if (key == "custom_mirrors" || key == "mirror") {
                 size_t p = 0;
                 while (p <= val.size()) {
@@ -262,9 +266,11 @@ static void loadConfigOnce()
             addMirror(g_mirrors, custom[i], true, std::string());
     }
 
-    // 3.5：MCP 默认安全——配置文件里没有 mcp_token 行（首次运行 / 从旧版升级）时自动生成并写回；
-    // 用户之后主动清空 mcp_token= 想免鉴权则保持为空，不再重复生成
-    if (!mcpTokenSeen) {
+    // 3.5：MCP 默认安全——
+    //   * 没有 mcp_token 行（首次运行 / 从 3.4 及更早升级）→ 生成并写回
+    //   * 有 mcp_token 行但为空、且还是旧版配置（无 github_token 行）→ 同样生成（旧模板里的空值不是用户选择）
+    //   * 新版配置里用户主动清空 → 尊重用户，不重复生成
+    if (!mcpTokenSeen || (mcpToken.empty() && !hasTokenKey)) {
         std::string tok = genToken();
         if (setConfigValue(path, "mcp_token", tok)) {
             // 写回成功：mcp.cpp 启动时读到的就是新令牌
