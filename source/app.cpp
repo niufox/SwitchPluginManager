@@ -539,12 +539,33 @@ static bool copyFileAtomic(const std::string& from, const std::string& to)
     return false;
 }
 
+static const char* ROOT = "sdmc:";
+
 static void mkdirP(const std::string& p)
 {
     for (size_t i = 0; i < p.size(); i++) {
         if (p[i] == '/' && i > 2) mkdir(p.substr(0, i).c_str(), 0777);
     }
     mkdir(p.c_str(), 0777);
+}
+
+// 下载暂存目录放进 cache（cache 里始终有 versions.txt，不会在 sd:/switch/PluginManager/ 下
+// 留一个平时空着、在相册/文件浏览里碍眼的 dl 目录）
+static std::string dlStageDir()
+{
+    return std::string(ROOT) + "/switch/PluginManager/cache/dl";
+}
+
+static void rmdirIfEmpty(const std::string& p) { rmdir(p.c_str()); }   // rmdir 只在空目录时成功
+
+// 清掉运行时产生的空目录：相册/hbmenu 里看见空目录很难受
+static void tidyEmptyDirs()
+{
+    std::string base = std::string(ROOT) + "/switch/PluginManager";
+    rmdirIfEmpty(dlStageDir());     // 下载完就撤掉
+    rmdirIfEmpty(base + "/dl");     // 旧版本遗留的独立 dl
+    rmdirIfEmpty(base + "/trash");  // 回收站清空后不留空壳
+    rmdirIfEmpty(base + "/backup"); // 备份删光后不留空壳
 }
 
 // ------------------------------------------------------------------ 3.5：回收站 / 备份 容量上限
@@ -724,8 +745,6 @@ static std::string g_toast;
 static int         g_toastT = 0;
 static std::string g_fw = "?";
 static std::string g_busySub;
-
-static const char* ROOT = "sdmc:";
 
 // ------------------------------------------------------------------ 后台下载任务（3.2）
 // 数据竞争约定：worker 在改变 phase 前写好相关 std::string 字段，main 先 acquire 读取 phase
@@ -1684,6 +1703,7 @@ static void cleanLeftoverFiles(int* removed, unsigned long long* freed)
     std::vector<std::string> fl;
     unsigned long long bytes = 0;
     std::string base = std::string(ROOT) + "/switch/PluginManager";
+    collectCleanables(dlStageDir(), true, &fl, &bytes);
     collectCleanables(base + "/dl", true, &fl, &bytes);
     collectCleanables(base + "/cache", false, &fl, &bytes);
     int n = 0;
@@ -1736,7 +1756,7 @@ static bool fixFetchAtmosAsset(bool wantZip, NetCallbacks* cb, std::string* loca
     }
     if (!found) { *err = wantZip ? "atmosphere zip asset not found" : "fusee.bin asset not found"; *code = 2; return false; }
 
-    std::string dl = std::string(ROOT) + "/switch/PluginManager/dl";
+    std::string dl = dlStageDir();
     mkdirP(dl);
     std::string path = dl + "/" + (wantZip ? std::string("atmo_fix_") : std::string("fusee_fix_")) + pick.name;
     g_job.assetName = pick.name;
@@ -2685,6 +2705,7 @@ static void runDiag()
         Diag d; d.title = S_D_FREE; d.advice = -1; d.fix = FIX_NONE;
         unsigned long long cleanBytes = 0;
         std::string pbase = std::string(ROOT) + "/switch/PluginManager";
+        collectCleanables(dlStageDir(), true, &cleanList, &cleanBytes);
         collectCleanables(pbase + "/dl", true, &cleanList, &cleanBytes);
         collectCleanables(pbase + "/cache", false, &cleanList, &cleanBytes);
         struct statvfs sv;
@@ -4885,6 +4906,7 @@ static std::string fixTxtContent()
         std::vector<std::string> fl;
         std::string pbase = std::string(ROOT) + "/switch/PluginManager";
         unsigned long long bytes = 0;
+        collectCleanables(dlStageDir(), true, &fl, &bytes);
         collectCleanables(pbase + "/dl", true, &fl, &bytes);
         collectCleanables(pbase + "/cache", false, &fl, &bytes);
         snprintf(b, sizeof(b), "cleanable_leftovers: %d files, %s\n", (int)fl.size(), fmtKB(bytes).c_str()); o += b;
@@ -5275,6 +5297,7 @@ int main(int argc, char** argv)
 
     loadVerCache();   // 上次在线检测到的最新版本（离线兜底），随后后台实时刷新
     scanCard();
+    tidyEmptyDirs();         // 顺手清掉上次运行留下的空目录
     pruneStorage();          // 3.5：回收站 + 备份 超过 backup_cap_mb（默认 1 GB）自动清理最旧条目
     fwCheckupOnStartup();    // 3.5：固件号相对上次运行有变化 → 弹出适配体检报告
     startUpdThread();
@@ -5289,6 +5312,10 @@ int main(int argc, char** argv)
 
         pollJob();
         pollUpdates();
+        {
+            static int tidyTick = 0;
+            if ((tidyTick++ % 600) == 0) tidyEmptyDirs();   // 单次仅 4 次 rmdir，空的才成功
+        }
         // 空闲时自动刷新在线版本：启动已触发一次，之后缓存超过 6 小时自动再刷（3.5：配合 ETag 304，保护 API 配额）；
         // 失败 5 分钟退避，撞限流则 1 小时 / 15 分钟退避。判定逻辑在 core.cpp，与宿主单测共用一份实现
         {
@@ -5469,6 +5496,7 @@ int main(int argc, char** argv)
     stopUpdThreadAndJoin();
     cancelJobAndJoin();   // 退出前安全取消后台下载并回收线程，避免退出卡死
     netExit();
+    tidyEmptyDirs();         // 退出前再清一次，别在卡上留空目录
     framebufferClose(&g_fb);
     return 0;
 }
