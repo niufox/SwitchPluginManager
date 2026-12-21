@@ -3522,13 +3522,16 @@ static std::string fitStrEllipsis(const std::string& s, int maxW, const char* el
     int ew = textW(ellip);
     std::string acc;
     const char* p = s.c_str();
-    while (*p) {
+    size_t remain = s.size();
+    while (remain > 0) {
         unsigned char c = (unsigned char)*p;
-        int n = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 1;
-        std::string one(p, (size_t)n);
+        size_t n = (c >= 0xF0) ? 4 : (c >= 0xE0) ? 3 : (c >= 0xC0) ? 2 : 1;
+        if (n > remain) n = remain;   // 截断在字符中间时只取剩余长度，绝不越界读
+        std::string one(p, n);
         if (textW(acc + one) + ew > maxW) break;
         acc += one;
         p += n;
+        remain -= n;
     }
     if (acc.empty()) return std::string(ellip);
     return acc + ellip;
