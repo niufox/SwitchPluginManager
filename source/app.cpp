@@ -3091,7 +3091,7 @@ static void drawHeader()
 
 static void drawSidebar()
 {
-    // 按侧栏显示顺序排列（= TAB_* 编号）：已安装 / 推荐 / 诊断 / MCP / 关于 / 重启引导（固定最下面）
+    // 按侧栏显示顺序排列（= TAB_* 编号）：已安装 / 推荐 / 诊断 / MCP / 关于 / 对时 / 重启引导（固定最下面）
     const int ids[TAB_COUNT] = { S_T_INST, S_T_REC, S_T_DIAG, S_T_MCP, S_T_ABOUT, S_T_TIME, S_T_BOOT };
     const char* icons[TAB_COUNT] = { "1", "2", "3", "4", "5", "6", "7" };
     int y0 = HEAD_H + 10;
