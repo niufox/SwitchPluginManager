@@ -20,7 +20,7 @@
 #include "timesync.h"
 
 extern const char* const SZ[S_COUNT][LNG_COUNT];
-extern int g_tsLang;       // app.cpp 每帧同步当前语言
+static int g_tsLangLocal = LNG_ZH;   // 由 app.cpp 每帧同步（tsDeviceSetLanguage）
 
 // ------------------------------------------------------------------ 硬编码可信时间源（不接受用户任意输入）
 struct TsNtpSource { const char* host; const char* name; };
@@ -70,7 +70,7 @@ int tsDeviceErrorTextId(int cause) { return tsErrId(cause); }
 
 static const char* tsL(int id)
 {
-    int lang = g_tsLang;
+    int lang = g_tsLangLocal;
     if (lang < 0 || lang >= LNG_COUNT) lang = LNG_ZH;
     return SZ[id][lang];
 }
@@ -217,7 +217,6 @@ static bool tsHttpQueryOne(const char* url, TsHttpResult* out)
 
 // ------------------------------------------------------------------ 后台任务（一次查询 / 校准）
 static std::mutex g_tsMx;
-int g_tsLang = LNG_ZH;   // app.cpp 每帧同步当前语言（设备层文案本地化用）
 static TsSnapshot g_tsSnap, g_tsResult;
 static std::atomic<bool> g_tsRunning(false), g_tsDone(false);
 static Thread g_tsThread;
@@ -337,6 +336,8 @@ static void tsWorker(void*)
     g_tsDone.store(true, std::memory_order_release);
 }
 
+void tsDeviceSetLanguage(int lang) { g_tsLangLocal = lang; }
+
 void tsDeviceInit()
 {
     // netInit() 由 app.cpp 统一负责（nifm + bsd + curl_global_init），此处不再二次初始化/退出。
@@ -426,7 +427,10 @@ void tsDeviceStartQuery(bool forceCalibrate)
 
 #else  // !__SWITCH__：宿主桩（不参与 NRO 构建，便于未来链接冒烟测试）
 
+static int g_tsLangLocal = 0;
+
 int tsDeviceErrorTextId(int) { return 0; }
+void tsDeviceSetLanguage(int lang) { g_tsLangLocal = lang; }
 void tsDeviceInit() {}
 void tsDeviceExit() {}
 void tsDevicePoll() {}

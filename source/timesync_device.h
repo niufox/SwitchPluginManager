@@ -21,6 +21,9 @@ struct TsSnapshot {
 };
 
 // 主线程调用：启动/查询/校准；均为异步（线程 + 快照），不阻塞渲染循环。
+// 文案本地化：由 app.cpp 每帧同步当前 g_lang（宿主桩为空实现）
+void tsDeviceSetLanguage(int lang);
+
 void tsDeviceInit();
 void tsDeviceExit();
 void tsDevicePoll();                 // 每帧合并后台结果

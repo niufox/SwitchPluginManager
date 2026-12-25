@@ -5751,7 +5751,7 @@ int main(int argc, char** argv)
 
     netSetRoot(ROOT);
     netReloadConfig();
-    g_tsLang = g_lang;
+    tsDeviceSetLanguage(g_lang);
     tsDeviceInit();
     mcpSetRoot(ROOT);
     mcpSetSystem("23.6.0", "Nintendo Switch (generic)");
@@ -5774,7 +5774,7 @@ int main(int argc, char** argv)
 
         pollJob();
         pollUpdates();
-        g_tsLang = g_lang;      // 设备层文案与界面语言保持同步
+        tsDeviceSetLanguage(g_lang);      // 设备层文案与界面语言保持同步
         tsDevicePoll();         // 3.6 对时：后台查询结果合并到主线程快照
         {
             static int tidyTick = 0;
