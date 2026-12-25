@@ -13,6 +13,8 @@
 #include <algorithm>
 #include "net.h"
 #include "ghjson.h"
+#include "core.h"
+#include "ca_bundle.h"
 
 static bool g_inited = false;
 static bool g_ok     = false;
@@ -47,6 +49,7 @@ static bool g_directFirst = true;
 static std::string g_root = "sdmc:";
 static std::string g_ghToken;        // 3.5：可选 GitHub token（只随直连请求发送）
 static bool g_rateLimited = false;   // 3.5：本次会话撞到 API 限流后熔断
+static std::string g_caPath;         // 3.6：内置根证书落盘路径（CURLOPT_CAINFO）
 
 // 会话内记忆：直连失败过则降权
 static bool g_directBadDl = false;
@@ -189,6 +192,9 @@ static void addMirror(std::vector<MirrorDef>& list, const std::string& prefixIn,
     if (prefix.empty()) return;
     if (prefix.find("://") == std::string::npos) prefix = "https://" + prefix;
     if (!endsWith(prefix, "/")) prefix += "/";
+    // 3.6：镜像前缀也必须是合法 http/https URL
+    std::string urlerr;
+    if (!coreUrlAllowed(prefix, &urlerr)) return;
     for (size_t i = 0; i < list.size(); i++)
         if (list[i].prefix == prefix) return;
     MirrorDef m;
@@ -287,6 +293,7 @@ void netSetRoot(const char* root)
     if (r.empty()) r = "sdmc:";
     if (g_root != r) {
         g_root = r;
+        g_caPath.clear();
         g_cfgLoaded = false;
         g_apiProbed = false;
         g_directBadDl = g_directBadApi = false;
@@ -325,7 +332,8 @@ static const char* curlErrText(CURLcode rc)
     case CURLE_COULDNT_CONNECT:      return "connect failed";
     case CURLE_OPERATION_TIMEDOUT:   return "timeout";
     case CURLE_SSL_CONNECT_ERROR:    return "TLS handshake failed";
-    case CURLE_PEER_FAILED_VERIFICATION: return "TLS verify failed";
+    case CURLE_PEER_FAILED_VERIFICATION: return "TLS verify failed (check console clock/CA)";
+    case CURLE_SSL_CACERT_BADFILE:   return "TLS CA bundle unusable";
     case CURLE_PARTIAL_FILE:         return "transfer incomplete";
     case CURLE_WRITE_ERROR:          return "write failed";
     case CURLE_GOT_NOTHING:          return "empty reply";
@@ -397,69 +405,186 @@ static int cancelXferCb(void* ud, curl_off_t, curl_off_t, curl_off_t, curl_off_t
     return 0;
 }
 
+struct LocCtx {
+    std::string location;
+};
+static size_t locHdrCb(char* buf, size_t sz, size_t n, void* ud);
+static bool applyTlsOpts(CURL* h, std::string* err);
+static bool isRedirectCode(long code);
+
 // 轻量探测：Range 0-1023，3.5 秒超时，成功（200/206 且有数据）返回 true 与耗时 ms
 static bool probeUrl(const std::string& url, bool api, const NetCallbacks* cb, long* msOut, std::string* why)
 {
     if (isCancelled(cb)) { if (why) *why = "cancelled"; return false; }
-    CURL* h = curl_easy_init();
-    if (!h) { if (why) *why = "curl init failed"; return false; }
+    std::string curUrl = url;
+    std::string uerr;
+    if (!coreUrlAllowed(curUrl, &uerr)) { if (why) *why = "blocked url: " + uerr; return false; }
+    for (int redirect = 0; ; redirect++) {
+        if (isCancelled(cb)) { if (why) *why = "cancelled"; return false; }
+        CURL* h = curl_easy_init();
+        if (!h) { if (why) *why = "curl init failed"; return false; }
 
-    struct curl_slist* hdrs = nullptr;
-    hdrs = curl_slist_append(hdrs, (std::string("User-Agent: ") + kUA).c_str());
-    if (api) hdrs = curl_slist_append(hdrs, "Accept: application/vnd.github+json");
+        struct curl_slist* hdrs = nullptr;
+        hdrs = curl_slist_append(hdrs, (std::string("User-Agent: ") + kUA).c_str());
+        if (api) hdrs = curl_slist_append(hdrs, "Accept: application/vnd.github+json");
 
-    ProbeCtx pc;
-    CancelCtx cc; cc.cb = cb;
+        ProbeCtx pc;
+        CancelCtx cc; cc.cb = cb;
+        LocCtx lc;
 
-    curl_easy_setopt(h, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
-    curl_easy_setopt(h, CURLOPT_RANGE, "0-1023");
-    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, probeWriteCb);
-    curl_easy_setopt(h, CURLOPT_WRITEDATA, &pc);
-    curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, cancelXferCb);
-    curl_easy_setopt(h, CURLOPT_XFERINFODATA, &cc);
-    curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, api ? 4000L : 3500L);
-    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, 2500L);
-    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(h, CURLOPT_MAXREDIRS, 4L);
-    curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(h, CURLOPT_URL, curUrl.c_str());
+        curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
+        curl_easy_setopt(h, CURLOPT_RANGE, "0-1023");
+        curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, probeWriteCb);
+        curl_easy_setopt(h, CURLOPT_WRITEDATA, &pc);
+        curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, locHdrCb);
+        curl_easy_setopt(h, CURLOPT_HEADERDATA, &lc);
+        curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, cancelXferCb);
+        curl_easy_setopt(h, CURLOPT_XFERINFODATA, &cc);
+        curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(h, CURLOPT_TIMEOUT_MS, api ? 4000L : 3500L);
+        curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT_MS, 2500L);
+        if (!applyTlsOpts(h, &uerr)) {
+            curl_slist_free_all(hdrs);
+            curl_easy_cleanup(h);
+            if (why) *why = uerr;
+            return false;
+        }
 
-    CURLcode rc = curl_easy_perform(h);
-    long code = 0;
-    double total = 0;
-    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_getinfo(h, CURLINFO_TOTAL_TIME, &total);
-    curl_slist_free_all(hdrs);
-    curl_easy_cleanup(h);
+        CURLcode rc = curl_easy_perform(h);
+        long code = 0;
+        double total = 0;
+        curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+        curl_easy_getinfo(h, CURLINFO_TOTAL_TIME, &total);
+        curl_slist_free_all(hdrs);
+        curl_easy_cleanup(h);
 
-    if (isCancelled(cb) || rc == CURLE_ABORTED_BY_CALLBACK) {
-        if (why) *why = "cancelled";
+        if (isCancelled(cb) || rc == CURLE_ABORTED_BY_CALLBACK) {
+            if (why) *why = "cancelled";
+            return false;
+        }
+        if (rc == CURLE_OK && isRedirectCode(code)) {
+            CoreRedirectPolicy pol = coreRedirectPolicy(curUrl, lc.location, redirect, 4);
+            if (!pol.allowed) {
+                if (why) *why = "redirect blocked: " + pol.reason;
+                return false;
+            }
+            curUrl = pol.nextUrl;
+            continue;
+        }
+        // 服务器无视 Range 且数据超过 16KB 时会被我们主动截断（CURLE_WRITE_ERROR），仍视为可用
+        bool codeOk = (code == 200 || code == 206);
+        bool rcOk = (rc == CURLE_OK) || (pc.cap && rc == CURLE_WRITE_ERROR);
+        if (rcOk && codeOk && pc.got > 0) {
+            if (msOut) *msOut = (long)(total * 1000.0 + 0.5);
+            return true;
+        }
+        if (why) {
+            if (code != 0 && !codeOk) {
+                char b[64];
+                snprintf(b, sizeof(b), "HTTP %ld", code);
+                *why = b;
+            } else if (rc != CURLE_OK) {
+                char b[128];
+                snprintf(b, sizeof(b), "%s (curl %d)", curlErrText(rc), (int)rc);
+                *why = b;
+            } else {
+                *why = "empty reply";
+            }
+        }
         return false;
     }
-    // 服务器无视 Range 且数据超过 16KB 时会被我们主动截断（CURLE_WRITE_ERROR），仍视为可用
-    bool codeOk = (code == 200 || code == 206);
-    bool rcOk = (rc == CURLE_OK) || (pc.cap && rc == CURLE_WRITE_ERROR);
-    if (rcOk && codeOk && pc.got > 0) {
-        if (msOut) *msOut = (long)(total * 1000.0 + 0.5);
+}
+
+// 3.6：把内置根证书写到 SD 上的固定路径，供 libcurl/mbedTLS 做 CA 校验。
+// 写盘失败时返回 false（调用方必须失败关闭，绝不降级为关闭校验）。
+static bool ensureCaBundle(std::string* pathOut, std::string* err)
+{
+    if (!kRootCaPem || !kRootCaPem[0]) {
+        if (err) *err = "embedded CA bundle missing";
+        return false;
+    }
+    if (!g_caPath.empty()) {
+        if (pathOut) *pathOut = g_caPath;
         return true;
     }
-    if (why) {
-        if (code != 0 && !codeOk) {
-            char b[64];
-            snprintf(b, sizeof(b), "HTTP %ld", code);
-            *why = b;
-        } else if (rc != CURLE_OK) {
-            char b[128];
-            snprintf(b, sizeof(b), "%s (curl %d)", curlErrText(rc), (int)rc);
-            *why = b;
-        } else {
-            *why = "empty reply";
+    std::string dir = g_root + "/switch/PluginManager";
+    mkdirP(g_root + "/switch");
+    mkdirP(dir);
+    std::string path = dir + "/ca_bundle.pem";
+    // 已有内容一致则复用，避免每次启动重写
+    size_t pemLen = strlen(kRootCaPem);
+    bool same = false;
+    FILE* rf = fopen(path.c_str(), "rb");
+    if (rf) {
+        fseek(rf, 0, SEEK_END);
+        long sz = ftell(rf);
+        if (sz == (long)pemLen) {
+            fseek(rf, 0, SEEK_SET);
+            std::string cur;
+            cur.resize(pemLen);
+            if (fread(&cur[0], 1, pemLen, rf) == pemLen && cur == std::string(kRootCaPem, pemLen)) same = true;
+        }
+        fclose(rf);
+    }
+    if (!same) {
+        std::string tmp = path + ".pmtmp";
+        FILE* o = fopen(tmp.c_str(), "wb");
+        if (!o) {
+            if (err) *err = "CA bundle write failed (storage read-only/full?)";
+            return false;
+        }
+        size_t wr = fwrite(kRootCaPem, 1, pemLen, o);
+        bool ok = (wr == pemLen) && fflush(o) == 0 && fclose(o) == 0;
+        if (!ok) {
+            remove(tmp.c_str());
+            if (err) *err = "CA bundle write failed";
+            return false;
+        }
+        if (rename(tmp.c_str(), path.c_str()) != 0) {
+            // FAT 覆盖语义：目标存在时先删再 rename（tmp 完整写入后再替换）
+            remove(path.c_str());
+            if (rename(tmp.c_str(), path.c_str()) != 0) {
+                remove(tmp.c_str());
+                if (err) *err = "CA bundle install failed";
+                return false;
+            }
         }
     }
-    return false;
+    g_caPath = path;
+    if (pathOut) *pathOut = g_caPath;
+    return true;
+}
+
+// 统一 HTTPS 校验与手动重定向设置：启用 CA 校验、禁止 libcurl 自动跟随重定向
+static bool applyTlsOpts(CURL* h, std::string* err)
+{
+    std::string ca;
+    if (!ensureCaBundle(&ca, err)) return false;
+    curl_easy_setopt(h, CURLOPT_CAINFO, ca.c_str());
+    curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
+    return true;
+}
+
+static bool isRedirectCode(long code)
+{
+    return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+}
+
+static size_t locHdrCb(char* buf, size_t sz, size_t n, void* ud)
+{
+    LocCtx* lc = (LocCtx*)ud;
+    size_t len = sz * n;
+    std::string line(buf, len);
+    std::string low = lowerStr(line);
+    if (low.compare(0, 9, "location:") == 0) {
+        std::string v = trim(line.substr(9));
+        if (!v.empty()) lc->location = v;
+    }
+    return len;
 }
 
 // ------------------------------------------------------------------ 候选与排序
@@ -478,7 +603,7 @@ static std::vector<Cand> buildCandidates(const std::string& orig, bool api)
     d.mirrorIdx = -1;
     d.name = "direct";
     d.url = orig;
-    out.push_back(d);
+    if (coreUrlAllowed(orig)) out.push_back(d);
 
     if (!g_mirrorsEnabled) return out;
     bool githubTarget = (orig.find("github.com/") != std::string::npos) ||
@@ -491,7 +616,7 @@ static std::vector<Cand> buildCandidates(const std::string& orig, bool api)
         c.mirrorIdx = (int)i;
         c.name = g_mirrors[i].name;
         c.url = g_mirrors[i].prefix + orig;
-        out.push_back(c);
+        if (coreUrlAllowed(c.url)) out.push_back(c);
     }
     return out;
 }
@@ -576,16 +701,24 @@ static size_t writeBodyCb(char* p, size_t sz, size_t n, void* ud)
     return len;
 }
 
+struct ApiHdrCtx {
+    std::string etag;
+    std::string location;
+};
+
 static size_t apiHdrCb(char* buf, size_t sz, size_t n, void* ud)
 {
-    std::string* etag = (std::string*)ud;
+    ApiHdrCtx* hc = (ApiHdrCtx*)ud;
     size_t len = sz * n;
     std::string line(buf, len);
     std::string low = lowerStr(line);
     if (low.compare(0, 5, "etag:") == 0) {
         std::string v = trim(line.substr(5));
         // 去掉引号与 W/ 前缀，保留原样用于 If-None-Match
-        if (!v.empty()) *etag = v;
+        if (!v.empty()) hc->etag = v;
+    } else if (low.compare(0, 9, "location:") == 0) {
+        std::string v = trim(line.substr(9));
+        if (!v.empty()) hc->location = v;
     }
     return len;
 }
@@ -598,72 +731,94 @@ static bool httpGetOnce(const std::string& url, std::string* body,
     *statusOut = 0;
     if (etagOut) etagOut->clear();
     if (isCancelled(cb)) { if (err) *err = "cancelled"; return false; }
-    CURL* h = curl_easy_init();
-    if (!h) { if (err) *err = "curl init failed"; return false; }
+    std::string curUrl = url;
+    bool sendAuth = direct && !g_ghToken.empty();
+    std::string uerr;
+    if (!coreUrlAllowed(curUrl, &uerr)) { if (err) *err = "blocked url: " + uerr; return false; }
+    for (int redirect = 0; ; redirect++) {
+        if (isCancelled(cb)) { if (err) *err = "cancelled"; return false; }
+        CURL* h = curl_easy_init();
+        if (!h) { if (err) *err = "curl init failed"; return false; }
 
-    struct curl_slist* hdrs = nullptr;
-    std::string uaHdr = std::string("User-Agent: ") + kUA;
-    hdrs = curl_slist_append(hdrs, uaHdr.c_str());
-    hdrs = curl_slist_append(hdrs, "Accept: application/vnd.github+json");
-    // 3.5：token 只随直连请求发送，绝不发给第三方镜像
-    std::string authHdr;
-    if (direct && !g_ghToken.empty()) {
-        authHdr = std::string("Authorization: Bearer ") + g_ghToken;
-        hdrs = curl_slist_append(hdrs, authHdr.c_str());
-    }
-    std::string inmHdr;
-    if (etagIn && etagIn[0]) {
-        inmHdr = std::string("If-None-Match: ") + etagIn;
-        hdrs = curl_slist_append(hdrs, inmHdr.c_str());
-    }
-    CancelCtx cc; cc.cb = cb;
-    std::string etagGot;
-
-    curl_easy_setopt(h, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
-    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, writeBodyCb);
-    curl_easy_setopt(h, CURLOPT_WRITEDATA, body);
-    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, apiHdrCb);
-    curl_easy_setopt(h, CURLOPT_HEADERDATA, &etagGot);
-    curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, cancelXferCb);
-    curl_easy_setopt(h, CURLOPT_XFERINFODATA, &cc);
-    curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(h, CURLOPT_TIMEOUT, 12L);
-    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 6L);
-    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(h, CURLOPT_MAXREDIRS, 5L);
-    curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
-
-    CURLcode rc = curl_easy_perform(h);
-    long code = 0;
-    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
-    curl_slist_free_all(hdrs);
-    curl_easy_cleanup(h);
-    *statusOut = code;
-    if (etagOut && !etagGot.empty()) *etagOut = etagGot;
-
-    if (isCancelled(cb)) { if (err) *err = "cancelled"; return false; }
-    if (rc != CURLE_OK) {
-        if (err) {
-            char b[128];
-            snprintf(b, sizeof(b), "%s (curl %d)", curlErrText(rc), (int)rc);
-            *err = b;
+        struct curl_slist* hdrs = nullptr;
+        std::string uaHdr = std::string("User-Agent: ") + kUA;
+        hdrs = curl_slist_append(hdrs, uaHdr.c_str());
+        hdrs = curl_slist_append(hdrs, "Accept: application/vnd.github+json");
+        // 3.5：token 只随直连请求发送，绝不发给第三方镜像；3.6：跨源重定向剥离 Authorization
+        std::string authHdr;
+        if (sendAuth) {
+            authHdr = std::string("Authorization: Bearer ") + g_ghToken;
+            hdrs = curl_slist_append(hdrs, authHdr.c_str());
         }
-        return false;
-    }
-    if (code == 304) return true;   // Not Modified：内容未变，不消耗配额
-    if (code != 200) {
-        if (code == 403 || code == 429) g_rateLimited = true;   // 3.5：撞限流即熔断本次刷新
-        if (err) {
-            char b[96];
-            snprintf(b, sizeof(b), "HTTP %ld%s", code, code == 403 ? " rate limit" : "");
-            *err = b;
+        std::string inmHdr;
+        if (etagIn && etagIn[0]) {
+            inmHdr = std::string("If-None-Match: ") + etagIn;
+            hdrs = curl_slist_append(hdrs, inmHdr.c_str());
         }
-        return false;
+        CancelCtx cc; cc.cb = cb;
+        ApiHdrCtx hc;
+        body->clear();
+
+        curl_easy_setopt(h, CURLOPT_URL, curUrl.c_str());
+        curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
+        curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, writeBodyCb);
+        curl_easy_setopt(h, CURLOPT_WRITEDATA, body);
+        curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, apiHdrCb);
+        curl_easy_setopt(h, CURLOPT_HEADERDATA, &hc);
+        curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, cancelXferCb);
+        curl_easy_setopt(h, CURLOPT_XFERINFODATA, &cc);
+        curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(h, CURLOPT_TIMEOUT, 12L);
+        curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 6L);
+        if (!applyTlsOpts(h, &uerr)) {
+            curl_slist_free_all(hdrs);
+            curl_easy_cleanup(h);
+            if (err) *err = uerr;
+            return false;
+        }
+
+        CURLcode rc = curl_easy_perform(h);
+        long code = 0;
+        curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+        curl_slist_free_all(hdrs);
+        curl_easy_cleanup(h);
+        *statusOut = code;
+
+        if (isCancelled(cb)) { if (err) *err = "cancelled"; return false; }
+        if (rc != CURLE_OK) {
+            if (err) {
+                char b[128];
+                snprintf(b, sizeof(b), "%s (curl %d)", curlErrText(rc), (int)rc);
+                *err = b;
+            }
+            return false;
+        }
+        if (isRedirectCode(code)) {
+            CoreRedirectPolicy pol = coreRedirectPolicy(curUrl, hc.location, redirect, 5);
+            if (!pol.allowed) {
+                if (err) *err = "redirect blocked: " + pol.reason;
+                return false;
+            }
+            if (pol.stripSensitive) {
+                sendAuth = false;   // 跨源重定向：剥离 Authorization（Cookie 也不发送）
+                etagIn = nullptr;   // 条件请求头不带去其它源
+            }
+            curUrl = pol.nextUrl;
+            continue;
+        }
+        if (etagOut && !hc.etag.empty()) *etagOut = hc.etag;
+        if (code == 304) return true;   // Not Modified：内容未变，不消耗配额
+        if (code != 200) {
+            if (code == 403 || code == 429) g_rateLimited = true;   // 3.5：撞限流即熔断本次刷新
+            if (err) {
+                char b[96];
+                snprintf(b, sizeof(b), "HTTP %ld%s", code, code == 403 ? " rate limit" : "");
+                *err = b;
+            }
+            return false;
+        }
+        return true;
     }
-    return true;
 }
 
 bool netRateLimited() { return g_rateLimited; }
@@ -751,6 +906,7 @@ struct HdrCtx {
     size_t total = 0;
     long httpCode = 0;
     DlCtx* ctx = nullptr;
+    std::string location;
 };
 
 struct DlCtx {
@@ -798,6 +954,10 @@ static size_t hdrCb(char* buf, size_t sz, size_t n, void* ud)
             }
         }
     }
+    if (low.compare(0, 9, "location:") == 0) {
+        std::string v = trim(line.substr(9));
+        if (!v.empty()) hc->location = v;
+    }
     return len;
 }
 
@@ -805,7 +965,7 @@ static size_t dlWriteCb(char* p, size_t sz, size_t n, void* ud)
 {
     DlCtx* c = (DlCtx*)ud;
     size_t len = sz * n;
-    if (c->httpCode >= 400) return len;   // 丢弃错误页正文，避免污染 .part
+    if (c->httpCode >= 300) return len;   // 丢弃重定向/错误页正文，避免污染 .part
     if (c->f) {
         if (fwrite(p, 1, len, c->f) != len) {
             c->writeErr = true;
@@ -886,129 +1046,163 @@ static bool downloadOnce(const std::string& url, const std::string& part, size_t
         return false;
     }
 
-    FILE* f = fopen(part.c_str(), startOffset > 0 ? "ab" : "wb");
-    if (!f) { if (err) *err = "open dest failed"; return false; }
+    std::string curUrl = url;
+    std::string uerr;
+    if (!coreUrlAllowed(curUrl, &uerr)) { if (err) *err = "blocked url: " + uerr; return false; }
 
-    CURL* h = curl_easy_init();
-    if (!h) { fclose(f); remove(part.c_str()); if (err) *err = "curl init failed"; return false; }
-
-    DlCtx ctx;
-    ctx.f = f;
-    ctx.cb = cb;
-    ctx.startOffset = startOffset;
-    ctx.bytes = startOffset;
-    ctx.total = expectedSize > 0 ? (size_t)expectedSize : 0;
-    ctx.lastCb = startOffset;
-    HdrCtx hc; hc.total = ctx.total; hc.ctx = &ctx;
-    ctx.hdr = &hc;
-
-    struct curl_slist* hdrs = nullptr;
-    hdrs = curl_slist_append(hdrs, (std::string("User-Agent: ") + kUA).c_str());
-
-    curl_easy_setopt(h, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
-    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, dlWriteCb);
-    curl_easy_setopt(h, CURLOPT_WRITEDATA, &ctx);
-    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, hdrCb);
-    curl_easy_setopt(h, CURLOPT_HEADERDATA, &hc);
-    curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, dlXferCb);
-    curl_easy_setopt(h, CURLOPT_XFERINFODATA, &ctx);
-    curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
-    if (startOffset > 0) curl_easy_setopt(h, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)startOffset);
-    curl_easy_setopt(h, CURLOPT_TIMEOUT, 600L);
-    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 10L);
-    curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1024L);
-    curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 25L);
-    curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(h, CURLOPT_MAXREDIRS, 6L);
-    curl_easy_setopt(h, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(h, CURLOPT_SSL_VERIFYHOST, 0L);
-    curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
-
-    CURLcode rc = curl_easy_perform(h);
-    long code = 0;
-    curl_off_t clen = -1;
-    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_getinfo(h, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &clen);
-    curl_slist_free_all(hdrs);
-    curl_easy_cleanup(h);
-    if (fflush(f) != 0) ctx.writeErr = true;
-    fclose(f);
-    if (codeOut) *codeOut = code;
-
-    if (ctx.total == 0 && hc.total > 0) ctx.total = hc.total;
-    if (ctx.total == 0 && expectedSize > 0) ctx.total = (size_t)expectedSize;
-
-    if (ctx.cancelled || isCancelled(cb)) {
-        if (cancelledOut) *cancelledOut = true;
-        remove(part.c_str());
-        if (err) *err = "cancelled";
-        return false;
-    }
-
-    std::string why;
-    bool badData = false;
-    if (rc == CURLE_RANGE_ERROR && startOffset > 0) {
-        remove(part.c_str());
-        if (err) *err = "range unsupported";
-        return false;
-    }
-    if (rc != CURLE_OK) {
-        char b[128];
-        snprintf(b, sizeof(b), "%s (curl %d)", curlErrText(rc), (int)rc);
-        why = b;
-    } else if (code < 200 || code >= 300) {
-        char b[64];
-        snprintf(b, sizeof(b), "HTTP %ld", code);
-        why = b;
-    } else if (ctx.writeErr) {
-        why = "write failed (SD full?)";
-        badData = true;
-    } else if (ctx.bytes == 0) {
-        why = "empty file";
-        badData = true;
-    } else if (expectedSize > 0 && (unsigned long long)ctx.bytes != expectedSize) {
-        char b[96];
-        snprintf(b, sizeof(b), "size mismatch %zu/%llu", ctx.bytes, expectedSize);
-        why = b;
-        badData = (ctx.bytes > expectedSize);
-    } else if (expectedSize == 0 && startOffset == 0 && clen > 0 && (curl_off_t)ctx.bytes != clen) {
-        char b[96];
-        snprintf(b, sizeof(b), "size mismatch %zu/%lld", ctx.bytes, (long long)clen);
-        why = b;
-        badData = true;
-    }
-
-    if (!why.empty()) {
-        // 保留已有 .part 以便下一个镜像 Range 续传：
-        // 1) 本轮网络中断但已写入新字节；2) 之前已有部分数据且本轮 HTTP 错误（未写入）
-        bool keep = false;
-        if (!badData && !ctx.writeErr) {
-            if (rc != CURLE_OK && ctx.bytes > (size_t)startOffset) keep = true;
-            else if (startOffset > 0 && rc == CURLE_OK) keep = true;
+    for (int redirect = 0; ; redirect++) {
+        if (isCancelled(cb)) {
+            if (cancelledOut) *cancelledOut = true;
+            if (err) *err = "cancelled";
+            return false;
         }
-        if (keep) {
-            if (keepPart) *keepPart = true;
-        } else {
+        FILE* f = fopen(part.c_str(), startOffset > 0 ? "ab" : "wb");
+        if (!f) { if (err) *err = "open dest failed"; return false; }
+
+        CURL* h = curl_easy_init();
+        if (!h) { fclose(f); remove(part.c_str()); if (err) *err = "curl init failed"; return false; }
+
+        DlCtx ctx;
+        ctx.f = f;
+        ctx.cb = cb;
+        ctx.startOffset = startOffset;
+        ctx.bytes = startOffset;
+        ctx.total = expectedSize > 0 ? (size_t)expectedSize : 0;
+        ctx.lastCb = startOffset;
+        HdrCtx hc; hc.total = ctx.total; hc.ctx = &ctx;
+        ctx.hdr = &hc;
+
+        struct curl_slist* hdrs = nullptr;
+        hdrs = curl_slist_append(hdrs, (std::string("User-Agent: ") + kUA).c_str());
+
+        curl_easy_setopt(h, CURLOPT_URL, curUrl.c_str());
+        curl_easy_setopt(h, CURLOPT_HTTPHEADER, hdrs);
+        curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, dlWriteCb);
+        curl_easy_setopt(h, CURLOPT_WRITEDATA, &ctx);
+        curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, hdrCb);
+        curl_easy_setopt(h, CURLOPT_HEADERDATA, &hc);
+        curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, dlXferCb);
+        curl_easy_setopt(h, CURLOPT_XFERINFODATA, &ctx);
+        curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
+        if (startOffset > 0) curl_easy_setopt(h, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)startOffset);
+        curl_easy_setopt(h, CURLOPT_TIMEOUT, 600L);
+        curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+        curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 25L);
+        if (!applyTlsOpts(h, &uerr)) {
+            curl_slist_free_all(hdrs);
+            curl_easy_cleanup(h);
+            fclose(f);
+            if (startOffset == 0) remove(part.c_str());
+            if (err) *err = uerr;
+            return false;
+        }
+
+        CURLcode rc = curl_easy_perform(h);
+        long code = 0;
+        curl_off_t clen = -1;
+        curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+        curl_easy_getinfo(h, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &clen);
+        curl_slist_free_all(hdrs);
+        curl_easy_cleanup(h);
+        if (fflush(f) != 0) ctx.writeErr = true;
+        fclose(f);
+        if (codeOut) *codeOut = code;
+
+        if (ctx.total == 0 && hc.total > 0) ctx.total = hc.total;
+        if (ctx.total == 0 && expectedSize > 0) ctx.total = (size_t)expectedSize;
+
+        if (ctx.cancelled || isCancelled(cb)) {
+            if (cancelledOut) *cancelledOut = true;
             remove(part.c_str());
+            if (err) *err = "cancelled";
+            return false;
         }
-        if (err) *err = why;
-        return false;
-    }
 
-    if (cb && cb->progress) cb->progress(ctx.bytes, ctx.total ? ctx.total : ctx.bytes, cb->user);
-    return true;
+        if (rc == CURLE_OK && isRedirectCode(code)) {
+            CoreRedirectPolicy pol = coreRedirectPolicy(curUrl, hc.location, redirect, 6);
+            if (!pol.allowed) {
+                remove(part.c_str());
+                if (err) *err = "redirect blocked: " + pol.reason;
+                return false;
+            }
+            curUrl = pol.nextUrl;
+            continue;
+        }
+
+        std::string why;
+        bool badData = false;
+        if (rc == CURLE_RANGE_ERROR && startOffset > 0) {
+            remove(part.c_str());
+            if (err) *err = "range unsupported";
+            return false;
+        }
+        if (rc != CURLE_OK) {
+            char b[128];
+            snprintf(b, sizeof(b), "%s (curl %d)", curlErrText(rc), (int)rc);
+            why = b;
+        } else if (code < 200 || code >= 300) {
+            char b[64];
+            snprintf(b, sizeof(b), "HTTP %ld", code);
+            why = b;
+        } else if (ctx.writeErr) {
+            why = "write failed (SD full?)";
+            badData = true;
+        } else if (ctx.bytes == 0) {
+            why = "empty file";
+            badData = true;
+        } else if (expectedSize > 0 && (unsigned long long)ctx.bytes != expectedSize) {
+            char b[96];
+            snprintf(b, sizeof(b), "size mismatch %zu/%llu", ctx.bytes, expectedSize);
+            why = b;
+            badData = (ctx.bytes > expectedSize);
+        } else if (expectedSize == 0 && startOffset == 0 && clen > 0 && (curl_off_t)ctx.bytes != clen) {
+            char b[96];
+            snprintf(b, sizeof(b), "size mismatch %zu/%lld", ctx.bytes, (long long)clen);
+            why = b;
+            badData = true;
+        }
+
+        if (!why.empty()) {
+            // 保留已有 .part 以便下一个镜像 Range 续传：
+            // 1) 本轮网络中断但已写入新字节；2) 之前已有部分数据且本轮 HTTP 错误（未写入）
+            bool keep = false;
+            if (!badData && !ctx.writeErr) {
+                if (rc != CURLE_OK && ctx.bytes > (size_t)startOffset) keep = true;
+                else if (startOffset > 0 && rc == CURLE_OK) keep = true;
+            }
+            if (keep) {
+                if (keepPart) *keepPart = true;
+            } else {
+                remove(part.c_str());
+            }
+            if (err) *err = why;
+            return false;
+        }
+
+        if (cb && cb->progress) cb->progress(ctx.bytes, ctx.total ? ctx.total : ctx.bytes, cb->user);
+        return true;
+    }
 }
 
 bool netDownload(const std::string& url, const std::string& dest,
                  unsigned long long expectedSize,
-                 const NetCallbacks* cb, std::string* sourceOut, std::string* err)
+                 const NetCallbacks* cb, std::string* sourceOut, std::string* err,
+                 std::string* sha256Out)
 {
     if (err) err->clear();
     if (sourceOut) sourceOut->clear();
+    if (sha256Out) sha256Out->clear();
     loadConfigOnce();
     if (!netInitImpl()) { if (err) *err = "network init failed"; return false; }
     if (url.empty() || dest.empty()) { if (err) *err = "bad request"; return false; }
+    {
+        std::string uerr;
+        if (!coreUrlAllowed(url, &uerr)) {
+            if (err) *err = "blocked url: " + uerr;
+            return false;
+        }
+    }
 
     std::string part = dest + ".part";
 
@@ -1035,6 +1229,11 @@ bool netDownload(const std::string& url, const std::string& dest,
             if (expectedSize > 0 && offset == (size_t)expectedSize && offset > 0) {
                 if (moveFile(part, dest)) {
                     if (sourceOut) *sourceOut = c.name;
+                    if (sha256Out && !coreSha256File(dest, sha256Out)) {
+                        remove(dest.c_str());
+                        if (err) *err = "sha256 compute failed";
+                        return false;
+                    }
                     return true;
                 }
                 remove(part.c_str());
@@ -1054,6 +1253,11 @@ bool netDownload(const std::string& url, const std::string& dest,
                 if (sourceOut) *sourceOut = c.name;
                 if (c.mirrorIdx >= 0) g_mirrors[c.mirrorIdx].badDl = 0;
                 else g_directBadDl = false;
+                if (sha256Out && !coreSha256File(dest, sha256Out)) {
+                    remove(dest.c_str());
+                    if (err) *err = "sha256 compute failed";
+                    return false;
+                }
                 return true;
             }
             if (cancelled) {

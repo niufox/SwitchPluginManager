@@ -273,6 +273,28 @@ bool ghParseRelease(const std::string& js, ReleaseInfo* out)
             ai.url = u;
             const JVal* szv = a.find("size");
             if (szv && szv->type == JVal::NUM) ai.size = szv->num;
+            // 3.6：GitHub release API 若提供 digest（sha256:<hex>）则保留为期望摘要
+            std::string digest = getStr(a.find("digest"));
+            if (digest.empty()) digest = getStr(a.find("sha256"));
+            if (digest.size() > 7) {
+                // 不依赖 core，直接在此校验 sha256: 前缀与 64 位 hex
+                std::string low;
+                for (size_t k = 0; k < digest.size(); k++) {
+                    char c = digest[k];
+                    low += (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+                }
+                if (low.compare(0, 7, "sha256:") == 0) {
+                    std::string h = low.substr(7);
+                    if (h.size() == 64) {
+                        bool okHex = true;
+                        for (size_t k = 0; k < h.size(); k++) {
+                            char c = h[k];
+                            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) { okHex = false; break; }
+                        }
+                        if (okHex) ai.sha256 = h;
+                    }
+                }
+            }
             ai.name = getStr(a.find("name"));
             if (ai.name.empty()) {
                 size_t sl = u.find_last_of('/');

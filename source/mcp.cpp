@@ -47,6 +47,7 @@ static bool g_cfgForced = false;
 static std::string g_ipOverride;
 static std::atomic<bool> g_running(false);
 static std::atomic<bool> g_rebootReq(false);
+static bool (*g_rebootGate)(std::string*) = nullptr;
 static std::string g_lastError;
 static unsigned long long g_requests = 0;
 static std::vector<McpLogEntry> g_logs;
@@ -607,6 +608,11 @@ bool mcpTakeRebootRequest()
     if (g_rebootReq.load()) { g_rebootReq.store(false); return true; }
     return false;
 }
+void mcpSetRebootGate(bool (*fn)(std::string* reason))
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    g_rebootGate = fn;
+}
 void mcpUpdateSnapshot(const std::string& diagText, const std::string& fixText)
 {
     std::lock_guard<std::mutex> lk(g_mx);
@@ -1070,6 +1076,15 @@ static ToolResult toolReboot(const MJ* args)
     (void)args;
     if (!getAllowReboot()) return errText("reboot_to_hekate 未启用（在 config.ini 设置 mcp_allow_reboot=1 并重启服务后才暴露）");
     if (getRO()) return errText("只读模式下禁止重启 / reboot is disabled in read-only mode");
+    {
+        bool (*gate)(std::string*) = nullptr;
+        { std::lock_guard<std::mutex> lk(g_mx); gate = g_rebootGate; }
+        if (gate) {
+            std::string why;
+            if (!gate(&why))
+                return errText("后台任务进行中，暂不允许重启 / reboot refused: " + (why.empty() ? std::string("busy") : why));
+        }
+    }
     g_rebootReq.store(true);
     return okText("{\"ok\":true,\"queued\":true,\"note\":\"已请求主线程准备 reboot_payload.bin 并重启到 hekate；连接会随应用退出而断开\"}");
 }

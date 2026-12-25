@@ -32,6 +32,13 @@ jobs:
             dkp-pacman -S --noconfirm --needed switch-curl switch-mbedtls
           fi
 
+      - name: Ensure host zlib (full unzip/MCP coverage)
+        run: |
+          if ! printf '#include <zlib.h>\n' | g++ -E - >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends zlib1g-dev
+          fi
+
       - name: Host unit tests (ghjson / netCleanTag)
         run: |
           command -v g++ >/dev/null 2>&1 || dkp-pacman -S --noconfirm --needed gcc
@@ -41,8 +48,7 @@ jobs:
       - name: Host unit + socket tests (MCP server)
         run: |
           command -v g++ >/dev/null 2>&1 || dkp-pacman -S --noconfirm --needed gcc
-          # CI host image has no zlib headers; sd_unzip is covered by the NRO build, the rest of MCP is tested here
-          g++ -std=c++17 -Wall -Wextra -DMCP_TEST_NO_ZLIB -Isource tools/mcp_test.cpp source/mcp.cpp -lpthread -o /tmp/mcp_test
+          g++ -std=gnu++17 -Wall -Wextra -Isource tools/mcp_test.cpp source/mcp.cpp source/unzip.cpp -lz -lpthread -o /tmp/mcp_test
           /tmp/mcp_test
 
       - name: Host unit tests (core logic + presets)
@@ -50,6 +56,11 @@ jobs:
           command -v g++ >/dev/null 2>&1 || dkp-pacman -S --noconfirm --needed gcc
           g++ -std=c++17 -Wall -Wextra -Isource tools/core_test.cpp source/core.cpp source/preset.cpp source/strings.cpp -o /tmp/core_test
           /tmp/core_test
+
+      - name: Host regression suite (P0 hardening - net/core/compat/host/unzip/mcp)
+        run: |
+          command -v g++ >/dev/null 2>&1 || dkp-pacman -S --noconfirm --needed gcc
+          bash tools/run_host_tests.sh
 
       - name: Build (reproducible)
         run: |

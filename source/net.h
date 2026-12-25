@@ -7,6 +7,7 @@ struct AssetInfo {
     std::string name;
     std::string url;
     unsigned long long size = 0;
+    std::string sha256;   // 3.6：GitHub release asset digest（sha256:<hex>）小写 64 位；空=上游未提供
 };
 
 struct ReleaseInfo {
@@ -58,7 +59,8 @@ std::string netCleanTag(const std::string& tag);
 // sourceOut 返回命中线路名（"direct" 或镜像主机名）；err 返回完整尝试记录
 bool netDownload(const std::string& url, const std::string& dest,
                  unsigned long long expectedSize,
-                 const NetCallbacks* cb, std::string* sourceOut, std::string* err);
+                 const NetCallbacks* cb, std::string* sourceOut, std::string* err,
+                 std::string* sha256Out = nullptr);
 
 struct NetStatus {
     bool mirrorsEnabled = true;

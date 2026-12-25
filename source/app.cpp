@@ -122,6 +122,9 @@ static bool g_compatFromCache = false;
 static std::string g_appUpdateVer, g_appUpdateUrl;
 static std::string g_appUpdateAssetUrl;          // 自身更新包（PluginManager.nro）直链
 static unsigned long long g_appUpdateAssetSize = 0;
+static std::string g_appUpdateAssetSha256;       // 3.6：API digest / sidecar 声明的期望摘要
+static std::string g_appUpdateSidecarName, g_appUpdateSidecarUrl;
+static unsigned long long g_appUpdateSidecarSize = 0;
 static std::vector<std::string> g_zeroNcas;   // 0 字节 NCA 相对路径清单
 static bool g_quit = false;
 
@@ -564,6 +567,7 @@ static void tidyEmptyDirs()
     std::string base = std::string(ROOT) + "/switch/PluginManager";
     rmdirIfEmpty(dlStageDir());     // 下载完就撤掉
     rmdirIfEmpty(base + "/dl");     // 旧版本遗留的独立 dl
+    rmdirIfEmpty(base + "/staging");// 3.6：安装事务 staging 空目录
     rmdirIfEmpty(base + "/trash");  // 回收站清空后不留空壳
     rmdirIfEmpty(base + "/backup"); // 备份删光后不留空壳
 }
@@ -685,6 +689,68 @@ static bool endsWith(const std::string& s, const std::string& suf)
     return toLower(s.substr(s.size() - suf.size())) == suf;
 }
 
+// ------------------------------------------------------------------ 3.6 P0-1：资产完整性（SHA-256）
+static bool findSha256Sidecar(const ReleaseInfo& ri, const std::string& assetName, AssetInfo* out)
+{
+    if (!out) return false;
+    *out = AssetInfo();
+    std::string mainLow = toLower(assetName);
+    std::string want1 = mainLow + ".sha256";
+    std::string want2 = mainLow + ".sha256.txt";
+    for (size_t i = 0; i < ri.assets.size(); i++) {
+        std::string n = toLower(ri.assets[i].name);
+        if (n == want1 || n == want2) { *out = ri.assets[i]; return true; }
+    }
+    return false;
+}
+
+static bool downloadSidecarHash(const std::string& url, unsigned long long size, const std::string& name,
+                                const std::string& dir, const NetCallbacks* cb,
+                                std::string* hexOut, std::string* err)
+{
+    if (hexOut) hexOut->clear();
+    if (!coreSafeAssetName(name)) {
+        if (err) *err = "unsafe sha256 asset name";
+        return false;
+    }
+    std::string p = dir + "/.sha256-" + name;
+    remove(p.c_str());
+    std::string serr;
+    if (!netDownload(url, p, size, cb, nullptr, &serr)) {
+        remove(p.c_str());
+        if (err) *err = "sha256 asset download failed: " + serr;
+        return false;
+    }
+    std::string text = readFileSmall(p, 4096);
+    remove(p.c_str());
+    if (!coreExtractSha256Hex(text, hexOut)) {
+        if (err) *err = "invalid sha256 asset content";
+        return false;
+    }
+    return true;
+}
+
+// API digest 优先；否则查找并下载 <asset>.sha256 sidecar。返回 false 表示失败（失败关闭）
+static bool fetchExpectedSha(const ReleaseInfo& ri, const AssetInfo& main, const std::string& dir,
+                             const NetCallbacks* cb, std::string* expectedOut, std::string* err)
+{
+    if (expectedOut) expectedOut->clear();
+    std::string d = coreNormalizeSha256(main.sha256);
+    if (!d.empty()) {
+        if (expectedOut) *expectedOut = d;
+        return true;
+    }
+    AssetInfo side;
+    if (!findSha256Sidecar(ri, main.name, &side)) return true;   // 上游未提供 .sha256 资产
+    return downloadSidecarHash(side.url, side.size, side.name, dir, cb, expectedOut, err);
+}
+
+static std::string shortSha(const std::string& sha)
+{
+    if (sha.size() <= 16) return sha;
+    return sha.substr(0, 16) + "…";
+}
+
 static std::string fmtKB(unsigned long long b)
 {
     return coreFmtSize(b);   // 3.5：与宿主单测共用一份实现
@@ -779,6 +845,11 @@ struct BgJob {
     std::string name, ver, assetName, assetUrl, dlPath, source, err, installMsg;
     unsigned long long dlSize = 0;
     unsigned long long assetSize = 0;
+    // 3.6 P0-1：资产完整性校验
+    std::string sha256;          // 实际下载后的 SHA-256
+    std::string expectedSha256;  // 上游 digest / .sha256 资产声明的期望值；空=上游未提供
+    std::string sidecarName, sidecarUrl;
+    unsigned long long sidecarSize = 0;
 
     BgJob() : phase(BG_IDLE), cancel(false), decide(0), now(0), total(0), routeIdx(-1)
     {
@@ -788,7 +859,7 @@ struct BgJob {
 };
 static BgJob g_job;
 static Thread g_jobThread;
-static bool g_jobThreadRunning = false;
+static std::atomic<bool> g_jobThreadRunning(false);
 static bool g_jobDialog = false;
 static int  g_jobErrT = 0;
 static std::string g_jobErrName, g_jobErrText;
@@ -818,6 +889,17 @@ static bool jobIsActive()
     if (!g_jobThreadRunning) return false;
     int ph = g_job.phase.load(std::memory_order_acquire);
     return ph == BG_FETCH || ph == BG_DOWNLOAD || ph == BG_WAIT || ph == BG_INSTALL || ph == BG_FIX;
+}
+
+// 3.6 P0-3：MCP reboot 请求前检查后台任务（在 MCP 线程调用，g_jobThreadRunning 为 atomic）
+static bool rebootGateCb(std::string* reason)
+{
+    CoreRebootCheck c = coreRebootPrecondition(jobIsActive(), g_jobThreadRunning.load());
+    if (!c.ok) {
+        if (reason) *reason = c.reason;
+        return false;
+    }
+    return true;
 }
 
 static std::string sourceLabel(const std::string& src)
@@ -1129,6 +1211,9 @@ static void showBusy(const char* title, const std::string& sub, double frac)
 struct LiveVer {
     std::string tag, date, url, assetName, assetUrl;
     unsigned long long assetSize = 0;
+    std::string assetSha256;
+    std::string sidecarName, sidecarUrl;
+    unsigned long long sidecarSize = 0;
     long long when = 0;
     std::string etag;       // 3.5：ETag 条件请求缓存（304 不消耗 API 配额）
 };
@@ -1175,12 +1260,20 @@ static void applyAppUpdate()
     g_appUpdateUrl.clear();
     g_appUpdateAssetUrl.clear();
     g_appUpdateAssetSize = 0;
+    g_appUpdateAssetSha256.clear();
+    g_appUpdateSidecarName.clear();
+    g_appUpdateSidecarUrl.clear();
+    g_appUpdateSidecarSize = 0;
     if (!g_appLiveOk || g_appLive.tag.empty()) return;
     if (cmpVer(g_appLive.tag, PM_VERSION) > 0) {
         g_appUpdateVer = g_appLive.tag;
         g_appUpdateUrl = g_appLive.url.empty() ? "https://github.com/niufox/SwitchPluginManager/releases" : g_appLive.url;
         g_appUpdateAssetUrl = g_appLive.assetUrl;
         g_appUpdateAssetSize = g_appLive.assetSize;
+        g_appUpdateAssetSha256 = g_appLive.assetSha256;
+        g_appUpdateSidecarName = g_appLive.sidecarName;
+        g_appUpdateSidecarUrl = g_appLive.sidecarUrl;
+        g_appUpdateSidecarSize = g_appLive.sidecarSize;
     }
 }
 
@@ -1192,9 +1285,10 @@ static void saveVerCache()
     if (!f) return;
     fprintf(f, "# PluginManager version cache v2\n");
     if (g_appLiveOk)
-        fprintf(f, "app\t%s\t%s\t%s\t%lld\t%s\t%s\t%llu\t%s\n", g_appLive.tag.c_str(), g_appLive.date.c_str(),
+        fprintf(f, "app\t%s\t%s\t%s\t%lld\t%s\t%s\t%llu\t%s\t%s\t%s\t%s\t%llu\n", g_appLive.tag.c_str(), g_appLive.date.c_str(),
                 g_appLive.url.c_str(), g_appLive.when, g_appLive.assetName.c_str(), g_appLive.assetUrl.c_str(),
-                g_appLive.assetSize, g_appLive.etag.c_str());
+                g_appLive.assetSize, g_appLive.etag.c_str(), g_appLive.assetSha256.c_str(),
+                g_appLive.sidecarName.c_str(), g_appLive.sidecarUrl.c_str(), g_appLive.sidecarSize);
     for (std::map<std::string, LiveVer>::iterator it = g_liveVer.begin(); it != g_liveVer.end(); ++it) {
         const LiveVer& lv = it->second;
         fprintf(f, "%s\t%s\t%s\t%s\t%lld\t%s\t%s\t%llu\t%s\n", it->first.c_str(), lv.tag.c_str(), lv.date.c_str(),
@@ -1228,6 +1322,10 @@ static void loadVerCache()
         lv.when = atoll(fs[4].c_str());
         lv.assetName = fs[5]; lv.assetUrl = fs[6]; lv.assetSize = strtoull(fs[7].c_str(), nullptr, 10);
         if (fs.size() > 8) lv.etag = fs[8];
+        if (fs.size() > 9) lv.assetSha256 = coreNormalizeSha256(fs[9]);
+        if (fs.size() > 10) lv.sidecarName = fs[10];
+        if (fs.size() > 11) lv.sidecarUrl = fs[11];
+        if (fs.size() > 12) lv.sidecarSize = strtoull(fs[12].c_str(), nullptr, 10);
         if (fs[0] == "app") { g_appLive = lv; g_appLiveOk = true; }
         else if (!fs[0].empty()) g_liveVer[fs[0]] = lv;
         if (lv.when > g_lastUpdAt) g_lastUpdAt = lv.when;
@@ -1248,7 +1346,10 @@ static LiveVer liveFromRelease(const std::string& repo, const ReleaseInfo& ri, c
     for (int i = 0; i < kDbCount; i++) {
         if (kDb[i].repo && repo == kDb[i].repo) {
             AssetInfo a;
-            if (pickAsset(kDb[i], ri, &a)) { lv.assetName = a.name; lv.assetUrl = a.url; lv.assetSize = a.size; }
+            if (pickAsset(kDb[i], ri, &a)) {
+                lv.assetName = a.name; lv.assetUrl = a.url; lv.assetSize = a.size;
+                lv.assetSha256 = coreNormalizeSha256(a.sha256);
+            }
             break;
         }
     }
@@ -1269,6 +1370,13 @@ static LiveVer liveFromAppRelease(const ReleaseInfo& ri)
             lv.assetName = ri.assets[i].name;
             lv.assetUrl = ri.assets[i].url;
             lv.assetSize = ri.assets[i].size;
+            lv.assetSha256 = coreNormalizeSha256(ri.assets[i].sha256);
+            AssetInfo side;
+            if (findSha256Sidecar(ri, ri.assets[i].name, &side)) {
+                lv.sidecarName = side.name;
+                lv.sidecarUrl = side.url;
+                lv.sidecarSize = side.size;
+            }
             break;
         }
     }
@@ -1495,28 +1603,31 @@ static bool pickAsset(const DbEntry& e, const ReleaseInfo& ri, AssetInfo* out)
     };
     auto isZip = [&](const std::string& n) { return endsWith(n, ".zip") && !isSource(n); };
     auto isBin = [](const std::string& n) { return endsWith(n, ".ovl") || endsWith(n, ".ovls") || endsWith(n, ".nro"); };
+    auto usable = [](const AssetInfo& a) {
+        return coreSafeAssetName(a.name) && coreUrlAllowed(a.url);
+    };
 
     // 1) 名字含 hint 的 zip（保留完整目录结构里的语言包等附加文件）
     if (!hint.empty()) {
         for (size_t i = 0; i < ri.assets.size(); i++) {
             std::string n = toLower(ri.assets[i].name);
-            if (isZip(n) && n.find(hint) != std::string::npos) { *out = ri.assets[i]; return true; }
+            if (usable(ri.assets[i]) && isZip(n) && n.find(hint) != std::string::npos) { *out = ri.assets[i]; return true; }
         }
     }
     // 2) 名字含 hint 的 ovl / nro 直链
     if (!hint.empty()) {
         for (size_t i = 0; i < ri.assets.size(); i++) {
             std::string n = toLower(ri.assets[i].name);
-            if (isBin(n) && n.find(hint) != std::string::npos) { *out = ri.assets[i]; return true; }
+            if (usable(ri.assets[i]) && isBin(n) && n.find(hint) != std::string::npos) { *out = ri.assets[i]; return true; }
         }
     }
     // 3) 任意 ovl / nro 直链
     for (size_t i = 0; i < ri.assets.size(); i++) {
-        if (isBin(ri.assets[i].name)) { *out = ri.assets[i]; return true; }
+        if (usable(ri.assets[i]) && isBin(ri.assets[i].name)) { *out = ri.assets[i]; return true; }
     }
     // 4) 任意 zip（排除源码包 / latest.zip）
     for (size_t i = 0; i < ri.assets.size(); i++) {
-        if (isZip(ri.assets[i].name)) { *out = ri.assets[i]; return true; }
+        if (usable(ri.assets[i]) && isZip(ri.assets[i].name)) { *out = ri.assets[i]; return true; }
     }
     return false;
 }
@@ -1533,7 +1644,7 @@ static bool backupExisting(const std::string& src, const std::string& backupRoot
 // ------------------------------------------------------------------ 缓存与安装（3.2）
 struct CacheInfo {
     bool ok = false;
-    std::string path, dir, meta, asset, ver, source;
+    std::string path, dir, meta, asset, ver, source, sha256;
     unsigned long long size = 0;
 };
 
@@ -1574,6 +1685,7 @@ static bool readCache(int di, CacheInfo* out)
     out->asset = iniValue(c, "asset");
     out->ver = iniValue(c, "ver");
     out->source = iniValue(c, "source");
+    out->sha256 = iniValue(c, "sha256");
     std::string sz = iniValue(c, "size");
     out->size = (unsigned long long)strtoull(sz.c_str(), nullptr, 10);
     if (out->asset.empty() || strstr(out->asset.c_str(), "..") || strchr(out->asset.c_str(), '/'))
@@ -1587,7 +1699,8 @@ static bool readCache(int di, CacheInfo* out)
 }
 
 static bool writeCacheMeta(int di, const std::string& asset, const std::string& ver,
-                           unsigned long long size, const std::string& source)
+                           unsigned long long size, const std::string& source,
+                           const std::string& sha256)
 {
     if (di < 0 || di >= kDbCount) return false;
     std::string dir = cacheDirOf(di);
@@ -1599,6 +1712,7 @@ static bool writeCacheMeta(int di, const std::string& asset, const std::string& 
     c += "ver=" + ver + "\n";
     c += "size=" + std::to_string(size) + "\n";
     c += "source=" + (source.empty() ? std::string("direct") : source) + "\n";
+    if (!sha256.empty()) c += "sha256=" + sha256 + "\n";
     return writeFileAtomic(meta, c);
 }
 
@@ -1617,7 +1731,7 @@ static void cleanCache(int di)
     for (size_t i = 0; i < fl.size(); i++) remove((dir + "/" + fl[i]).c_str());
 }
 
-// 解压 / 拷贝安装（直接在调用线程执行；3.1 的备份 + 原子替换逻辑保持不变）
+// 解压 / 拷贝安装（3.6 P0-2：整包事务 staging + 预检 + 唯一备份/清单 + 失败自动回滚）
 static bool installFromFile(int di, const std::string& filePath, const std::string& assetName, std::string* detailOut)
 {
     bool ok = false;
@@ -1626,33 +1740,51 @@ static bool installFromFile(int di, const std::string& filePath, const std::stri
     const DbEntry& e = kDb[di];
     std::string keyName = (e.key && e.key[0]) ? e.key : "misc";
     std::string backupRoot = std::string(ROOT) + "/switch/PluginManager/backup/" + keyName;
+    std::string stagingRoot = std::string(ROOT) + "/switch/PluginManager/staging";
+    if (!coreSafeAssetName(assetName)) { if (detailOut) *detailOut = "unsafe asset name"; return false; }
 
     if (endsWith(assetName, ".zip")) {
+        ZipInstallOptions zopt;
+        zopt.backupRoot = backupRoot;
+        zopt.stagingRoot = stagingRoot;
         UnzipResult ur;
-        ok = zipExtract(filePath, ROOT, &ur, backupRoot);
-        if (!ok) detail = ur.err.empty() ? "unzip failed" : ur.err;
-        else if (ur.skipped > 0) detail = "skipped " + std::to_string(ur.skipped);
+        bool rawOk = zipInstallTransaction(filePath, ROOT, zopt, &ur);
+        // 3.6：skipped>0 不再视为成功（事务内预检/解压失败已返回 false，这里再显式拦截）
+        ok = coreInstallAccepted(rawOk, ur.skipped);
+        if (!ok) {
+            if (ur.skipped > 0 && ur.err.empty()) detail = "skipped " + std::to_string(ur.skipped);
+            else if (ur.skipped > 0) detail = "skipped " + std::to_string(ur.skipped) + ": " + ur.err;
+            else detail = ur.err.empty() ? "unzip failed" : ur.err;
+            if (ur.rolledBack) detail += " [rolled back]";
+        } else {
+            detail = "files " + std::to_string(ur.files) + ", backed up " + std::to_string(ur.backedUp);
+            if (!ur.backupDir.empty()) {
+                std::string br = ur.backupDir;
+                std::string rootStr = ROOT;
+                if (br.compare(0, rootStr.size(), rootStr) == 0) br = br.substr(rootStr.size());
+                while (!br.empty() && br[0] == '/') br = br.substr(1);
+                detail += ", backup " + br;
+            }
+        }
     } else if (endsWith(assetName, ".ovl") || endsWith(assetName, ".ovls")) {
-        mkdirP(std::string(ROOT) + "/switch/.overlays");
         bool keyOvl = e.key && strstr(e.key, ".ovl") != nullptr;
         std::string fname = keyOvl ? std::string(e.key) : assetName;
-        std::string dst = std::string(ROOT) + "/switch/.overlays/" + fname;
-        if (!backupExisting(dst, backupRoot, fname)) {
-            detail = "backup failed";
-        } else {
-            ok = copyFileAtomic(filePath, dst);
-            if (!ok) detail = "copy failed";
+        if (!coreSafeAssetName(fname)) { detail = "unsafe file name"; }
+        else {
+            UnzipResult ur;
+            ok = fileInstallTransaction(filePath, ROOT, std::string("switch/.overlays/") + fname, backupRoot, &ur);
+            if (!ok) detail = ur.err.empty() ? "install failed" : ur.err;
+            else detail = "backed up " + std::to_string(ur.backedUp);
         }
     } else if (endsWith(assetName, ".nro")) {
-        mkdirP(std::string(ROOT) + "/switch");
         bool keyNro = e.key && strstr(e.key, ".nro") != nullptr;
         std::string fname = keyNro ? std::string(e.key) : assetName;
-        std::string dst = std::string(ROOT) + "/switch/" + fname;
-        if (!backupExisting(dst, backupRoot, fname)) {
-            detail = "backup failed";
-        } else {
-            ok = copyFileAtomic(filePath, dst);
-            if (!ok) detail = "copy failed";
+        if (!coreSafeAssetName(fname)) { detail = "unsafe file name"; }
+        else {
+            UnzipResult ur;
+            ok = fileInstallTransaction(filePath, ROOT, std::string("switch/") + fname, backupRoot, &ur);
+            if (!ok) detail = ur.err.empty() ? "install failed" : ur.err;
+            else detail = "backed up " + std::to_string(ur.backedUp);
         }
     } else {
         detail = "unsupported file";
@@ -1759,16 +1891,37 @@ static bool fixFetchAtmosAsset(bool wantZip, NetCallbacks* cb, std::string* loca
     std::string dl = dlStageDir();
     mkdirP(dl);
     std::string path = dl + "/" + (wantZip ? std::string("atmo_fix_") : std::string("fusee_fix_")) + pick.name;
+    if (!coreSafeAssetName(pick.name) || !coreUrlAllowed(pick.url)) {
+        *err = "unsafe atmosphere asset";
+        *code = 2;
+        return false;
+    }
+    std::string expectedSha, shaErr;
+    if (!fetchExpectedSha(ri, pick, dl, cb, &expectedSha, &shaErr)) {
+        *err = shaErr.empty() ? std::string("sha256 check failed") : shaErr;
+        *code = 0;
+        return false;
+    }
     g_job.assetName = pick.name;
     g_job.assetUrl = pick.url;
     g_job.dlSize = pick.size;
+    g_job.expectedSha256 = expectedSha;
+    g_job.sha256.clear();
     g_job.now.store(0);
     g_job.total.store((size_t)pick.size);
     g_job.phase.store(BG_DOWNLOAD, std::memory_order_release);
-    std::string srcLine, derr;
-    if (!netDownload(pick.url, path, pick.size, cb, &srcLine, &derr)) {
+    std::string srcLine, derr, actualSha;
+    if (!netDownload(pick.url, path, pick.size, cb, &srcLine, &derr, &actualSha)) {
         if (g_job.cancel.load() || derr == "cancelled") { *err = "cancelled"; *code = -1; return false; }
         *err = derr.empty() ? std::string("download failed") : derr;
+        *code = 0;
+        return false;
+    }
+    g_job.sha256 = actualSha;
+    if (!expectedSha.empty() && coreLower(actualSha) != coreLower(expectedSha)) {
+        remove(path.c_str());
+        remove((path + ".part").c_str());
+        *err = "sha256 mismatch";
         *code = 0;
         return false;
     }
@@ -1804,9 +1957,14 @@ static void runFixJob()
         std::vector<std::string> only;
         only.push_back("atmosphere/hbl.nsp");
         only.push_back("hbmenu.nro");
+        ZipInstallOptions zopt;
+        zopt.backupRoot = bakRoot;
+        zopt.stagingRoot = R + "/switch/PluginManager/staging";
+        zopt.onlyFiles = only;
         UnzipResult ur;
-        ok = zipExtract(zip, R, &ur, bakRoot, &only);
+        bool rawOk = zipInstallTransaction(zip, R, zopt, &ur);
         remove(zip.c_str());
+        ok = coreInstallAccepted(rawOk, ur.skipped);
         if (!ok) { err = ur.err.empty() ? std::string("unzip hbl failed") : ur.err; jobFail(0, err); return; }
         if (!fileExists(R + "/atmosphere/hbl.nsp") || !fileExists(R + "/hbmenu.nro")) {
             jobFail(0, "hbl.nsp/hbmenu.nro missing in release");
@@ -1817,14 +1975,10 @@ static void runFixJob()
         std::string bin, tag;
         if (!fixFetchAtmosAsset(false, &cb, &bin, &tag, &code, &err)) { jobFail(code, err); return; }
         g_job.ver = tag;
-        std::string dstDir = R + "/bootloader/payloads";
-        mkdirP(dstDir);
-        std::string dst = dstDir + "/fusee.bin";
-        std::string rel = "bootloader/payloads/fusee.bin";
-        if (!backupExisting(dst, bakBase + "/fusee", rel)) { remove(bin.c_str()); jobFail(0, "backup fusee failed"); return; }
-        ok = copyFileAtomic(bin, dst);
+        UnzipResult ur;
+        ok = fileInstallTransaction(bin, R, "bootloader/payloads/fusee.bin", bakBase + "/fusee", &ur);
         remove(bin.c_str());
-        if (!ok) { jobFail(0, "replace fusee.bin failed"); return; }
+        if (!ok) { jobFail(0, ur.err.empty() ? std::string("replace fusee.bin failed") : ur.err); return; }
         detail = "fusee.bin (" + tag + ", backup: backup/atmo_fix/fusee)";
     } else if (act == FIX_PATCH) {
         g_job.phase.store(BG_FIX, std::memory_order_release);
@@ -1909,11 +2063,23 @@ static void runSelfUpdJob()
     std::string newPath = std::string(ROOT) + "/switch/PluginManager.nro.new";
     remove(newPath.c_str());
     remove((newPath + ".part").c_str());
+    std::string expectedSha = coreNormalizeSha256(g_job.expectedSha256);
+    if (expectedSha.empty() && !g_job.sidecarUrl.empty()) {
+        std::string serr;
+        std::string dir = std::string(ROOT) + "/switch/PluginManager";
+        mkdirP(dir);
+        if (!downloadSidecarHash(g_job.sidecarUrl, g_job.sidecarSize, g_job.sidecarName, dir,
+                                 &cb, &expectedSha, &serr)) {
+            jobFail(0, serr.empty() ? std::string("sha256 asset failed") : serr);
+            return;
+        }
+        g_job.expectedSha256 = expectedSha;
+    }
     g_job.phase.store(BG_DOWNLOAD, std::memory_order_release);
     g_job.now.store(0);
     g_job.total.store((size_t)g_job.assetSize);
-    std::string srcLine, derr;
-    if (!netDownload(g_job.assetUrl, newPath, g_job.assetSize, &cb, &srcLine, &derr)) {
+    std::string srcLine, derr, actualSha;
+    if (!netDownload(g_job.assetUrl, newPath, g_job.assetSize, &cb, &srcLine, &derr, &actualSha)) {
         if (g_job.cancel.load() || derr == "cancelled") {
             remove(newPath.c_str());
             remove((newPath + ".part").c_str());
@@ -1921,6 +2087,13 @@ static void runSelfUpdJob()
             return;
         }
         jobFail(0, derr.empty() ? std::string("download failed") : derr);
+        return;
+    }
+    g_job.sha256 = actualSha;
+    if (!expectedSha.empty() && coreLower(actualSha) != coreLower(expectedSha)) {
+        remove(newPath.c_str());
+        remove((newPath + ".part").c_str());
+        jobFail(0, "sha256 mismatch");
         return;
     }
     g_job.source = srcLine;
@@ -1936,7 +2109,13 @@ static void runSelfUpdJob()
     localtime_r(&tt, &tmv);
     strftime(ts, sizeof(ts), "%Y%m%d-%H%M%S", &tmv);
     std::string bak = bakDir + "/PluginManager.nro.before-v" PM_VERSION "-" + ts;
-    if (fileExists(self)) copyFileAtomic(self, bak);
+    for (int n = 2; fileExists(bak) && n < 1000; n++)
+        bak = bakDir + "/PluginManager.nro.before-v" PM_VERSION "-" + ts + "-" + std::to_string(n);
+    if (fileExists(self) && !copyFileAtomic(self, bak)) {
+        remove(newPath.c_str());
+        jobFail(0, "backup PluginManager.nro failed");
+        return;
+    }
     remove(self.c_str());
     bool ok = (rename(newPath.c_str(), self.c_str()) == 0);
     if (!ok) {
@@ -1945,6 +2124,7 @@ static void runSelfUpdJob()
     }
     if (!ok) { jobFail(0, "replace PluginManager.nro failed"); return; }
     g_job.installMsg = g_job.ver;
+    if (!g_job.sha256.empty()) g_job.installMsg += " (sha256 " + shortSha(g_job.sha256) + ")";
     g_job.phase.store(BG_DONE_OK, std::memory_order_release);
 }
 
@@ -1983,12 +2163,30 @@ static void jobEntry(void* arg)
         assetName = a.name;
 
         std::string dir = cacheDirOf(di);
+        mkdirP(dir);
+        // 3.6 P0-1：优先用 API digest，其次下载 <asset>.sha256 资产校验；上游没有则下载后记录本地 SHA-256
+        std::string expectedSha, shaErr;
+        if (!fetchExpectedSha(ri, a, dir, &cb, &expectedSha, &shaErr)) {
+            jobFail(0, shaErr.empty() ? std::string("sha256 asset failed") : shaErr);
+            return;
+        }
+        g_job.expectedSha256 = expectedSha;
+        g_job.sha256.clear();
         std::string path = dir + "/" + a.name;
         bool cachedOk = false;
         if (fileExists(path)) {
             long long sz = fileSize(path);
-            if (sz > 0 && (a.size == 0 || (unsigned long long)sz == a.size)) cachedOk = true;
-            else remove(path.c_str());
+            if (sz > 0 && (a.size == 0 || (unsigned long long)sz == a.size)) {
+                std::string cachedSha;
+                if (coreSha256File(path, &cachedSha) && (expectedSha.empty() || coreLower(cachedSha) == coreLower(expectedSha))) {
+                    cachedOk = true;
+                    g_job.sha256 = cachedSha;
+                } else {
+                    remove(path.c_str());   // 缓存内容与期望摘要不符：删除后重新下载
+                }
+            } else {
+                remove(path.c_str());
+            }
         }
         filePath = path;
         g_job.dlPath = path;
@@ -1997,14 +2195,21 @@ static void jobEntry(void* arg)
             g_job.now.store(0);
             g_job.total.store((size_t)a.size);
             g_job.phase.store(BG_DOWNLOAD, std::memory_order_release);
-            std::string srcLine, derr;
-            if (!netDownload(a.url, path, a.size, &cb, &srcLine, &derr)) {
+            std::string srcLine, derr, actualSha;
+            if (!netDownload(a.url, path, a.size, &cb, &srcLine, &derr, &actualSha)) {
                 if (g_job.cancel.load() || derr == "cancelled") {
                     remove((path + ".part").c_str());
                     g_job.phase.store(BG_IDLE);
                     return;
                 }
                 jobFail(0, derr.empty() ? std::string("download failed") : derr);
+                return;
+            }
+            g_job.sha256 = actualSha;
+            if (!expectedSha.empty() && coreLower(actualSha) != coreLower(expectedSha)) {
+                remove(path.c_str());
+                remove((path + ".part").c_str());
+                jobFail(0, "sha256 mismatch");
                 return;
             }
             g_job.source = srcLine;
@@ -2015,7 +2220,7 @@ static void jobEntry(void* arg)
             g_job.dlSize = sz > 0 ? (unsigned long long)sz : a.size;
         }
 
-        writeCacheMeta(di, a.name, g_job.ver, g_job.dlSize, g_job.source);
+        writeCacheMeta(di, a.name, g_job.ver, g_job.dlSize, g_job.source, g_job.sha256);
         g_job.now.store((size_t)g_job.dlSize);
         if (g_job.total.load() == 0 || g_job.total.load() > (size_t)g_job.dlSize)
             g_job.total.store((size_t)g_job.dlSize);
@@ -2035,6 +2240,10 @@ static void jobEntry(void* arg)
         if (g_job.assetName.empty() || g_job.dlPath.empty()) { jobFail(0, "cache missing"); return; }
         filePath = g_job.dlPath;
         assetName = g_job.assetName;
+        if (g_job.sha256.empty()) {
+            std::string h;
+            if (coreSha256File(filePath, &h)) g_job.sha256 = h;
+        }
     }
 
     g_job.phase.store(BG_INSTALL, std::memory_order_release);
@@ -2044,6 +2253,8 @@ static void jobEntry(void* arg)
     std::string detail;
     bool ok = installFromFile(di, filePath, assetName, &detail);
     if (ok) {
+        if (!g_job.sha256.empty()) detail += ", sha256 " + shortSha(g_job.sha256);
+        if (!g_job.expectedSha256.empty()) detail += " (verified)";
         cleanCache(di);   // 安装成功后删除缓存与 meta（备份由 installFromFile 负责）
         g_job.installMsg = detail;
         g_job.phase.store(BG_DONE_OK, std::memory_order_release);
@@ -2151,6 +2362,9 @@ static void startInstallNow(int di, bool fromCache)
         g_job.ver = ci.ver;
         g_job.source = ci.source;
         g_job.dlSize = ci.size;
+        g_job.sha256 = ci.sha256;
+        g_job.expectedSha256.clear();
+        g_job.sidecarName.clear(); g_job.sidecarUrl.clear(); g_job.sidecarSize = 0;
     } else {
         if (!e.repo || !e.repo[0]) {
             toast(std::string(L(S_INSTALL_FAIL)) + "  " + e.name + ": " + L(S_NOENTRY));
@@ -2163,6 +2377,9 @@ static void startInstallNow(int di, bool fromCache)
         g_job.ver.clear();
         g_job.source.clear();
         g_job.dlSize = 0;
+        g_job.sha256.clear();
+        g_job.expectedSha256.clear();
+        g_job.sidecarName.clear(); g_job.sidecarUrl.clear(); g_job.sidecarSize = 0;
     }
 
     g_job.dbIndex = di;
@@ -2381,6 +2598,9 @@ static void startFix(int act)
     g_job.errCode = 0;
     g_job.installMsg.clear();
     g_job.dlSize = 0;
+    g_job.sha256.clear();
+    g_job.expectedSha256.clear();
+    g_job.sidecarName.clear(); g_job.sidecarUrl.clear(); g_job.sidecarSize = 0;
     g_job.now.store(0);
     g_job.total.store(0);
     g_job.cancel.store(false);
@@ -2444,6 +2664,11 @@ static void startSelfUpdate()
     g_job.assetName = "PluginManager.nro";
     g_job.assetUrl = g_appUpdateAssetUrl;
     g_job.assetSize = g_appUpdateAssetSize;
+    g_job.expectedSha256 = g_appUpdateAssetSha256;
+    g_job.sha256.clear();
+    g_job.sidecarName = g_appUpdateSidecarName;
+    g_job.sidecarUrl = g_appUpdateSidecarUrl;
+    g_job.sidecarSize = g_appUpdateSidecarSize;
     g_job.dlPath = std::string(ROOT) + "/switch/PluginManager.nro.new";
     g_job.source.clear();
     g_job.err.clear();
@@ -3653,11 +3878,33 @@ struct PayloadPick {
     long long size = -1;
     bool ok = false;
     bool sawOversize = false;
+    bool sawInvalid = false;
+    std::string lastErr;
 };
 
 static bool payloadSizeOk(long long sz)
 {
-    return sz > 0 && sz <= (long long)IRAM_PAYLOAD_MAX_SIZE;
+    return corePayloadSizeOk(sz, (long long)IRAM_PAYLOAD_MAX_SIZE);
+}
+
+static bool validatePayloadFileContent(const std::string& path, long long sz,
+                                       std::string* kindOut, std::string* errOut)
+{
+    if (sz <= 0 || sz > (long long)IRAM_PAYLOAD_MAX_SIZE) {
+        if (errOut) *errOut = "payload size invalid";
+        return false;
+    }
+    std::vector<unsigned char> buf((size_t)sz);
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) { if (errOut) *errOut = "open payload failed"; return false; }
+    size_t got = fread(buf.data(), 1, (size_t)sz, f);
+    bool ferr = ferror(f) != 0;
+    fclose(f);
+    if (ferr || got != (size_t)sz) { if (errOut) *errOut = "read payload failed"; return false; }
+    CorePayloadCheck c = coreValidatePayload(buf.data(), got, (size_t)IRAM_PAYLOAD_MAX_SIZE);
+    if (!c.ok) { if (errOut) *errOut = c.err.empty() ? std::string("payload invalid") : c.err; return false; }
+    if (kindOut) *kindOut = c.kind;
+    return true;
 }
 
 static void considerPayload(const std::string& p, PayloadPick& out)
@@ -3665,8 +3912,32 @@ static void considerPayload(const std::string& p, PayloadPick& out)
     if (out.ok) return;
     long long sz = fileSize(p);
     if (sz < 0) return;
-    if (payloadSizeOk(sz)) { out.path = p; out.size = sz; out.ok = true; }
-    else if (sz > (long long)IRAM_PAYLOAD_MAX_SIZE) out.sawOversize = true;
+    if (sz > (long long)IRAM_PAYLOAD_MAX_SIZE) { out.sawOversize = true; return; }
+    if (!payloadSizeOk(sz)) {
+        out.sawInvalid = true;
+        if (out.lastErr.empty()) out.lastErr = "payload too small (<1024 bytes)";
+        return;
+    }
+    // 缓存最近一次文件内容校验结果，避免 boot 页每帧读盘/算哈希
+    static std::string cPath;
+    static long long cSize = -1;
+    static long cMtime = -1;
+    static bool cOk = false;
+    static std::string cErr;
+    long mt = fileMTime(p);
+    if (p == cPath && sz == cSize && mt == cMtime) {
+        if (cOk) { out.path = p; out.size = sz; out.ok = true; }
+        else { out.sawInvalid = true; if (out.lastErr.empty()) out.lastErr = cErr; }
+        return;
+    }
+    std::string err, kind;
+    bool ok = validatePayloadFileContent(p, sz, &kind, &err);
+    cPath = p; cSize = sz; cMtime = mt; cOk = ok; cErr = err;
+    if (ok) { out.path = p; out.size = sz; out.ok = true; }
+    else {
+        out.sawInvalid = true;
+        if (out.lastErr.empty()) out.lastErr = err;
+    }
 }
 
 static PayloadPick findHekatePayload()
@@ -3704,7 +3975,7 @@ static bool setBootwait(const char* val)
     std::string s = readFileSmall(p, 16384);
     if (s.empty()) return false;
 
-    copyFile(p, p + ".bak");   // 每次覆盖前刷新备份，保证可回滚
+    if (!copyFile(p, p + ".bak")) return false;   // 每次覆盖前刷新备份，保证可回滚
 
     std::string out;
     size_t pos = 0;
@@ -3815,24 +4086,43 @@ static bool preparePayloadFile(std::string* err)
 {
     PayloadPick pk = findHekatePayload();
     if (!pk.ok) {
-        *err = pk.sawOversize ? "payload > 147456 bytes" : "payload missing";
+        if (pk.sawInvalid && !pk.lastErr.empty()) *err = pk.lastErr;
+        else *err = pk.sawOversize ? "payload > 147456 bytes" : "payload missing";
         return false;
     }
     std::string dst = std::string(ROOT) + "/atmosphere/reboot_payload.bin";
     mkdirP(std::string(ROOT) + "/atmosphere");
 
-    if (fileExists(dst)) {
-        if (!copyFile(dst, dst + ".bak")) { *err = "backup dst failed"; return false; }
-    }
     std::string tmp = dst + ".tmp";
     if (!copyFile(pk.path, tmp)) { remove(tmp.c_str()); *err = "copy payload failed"; return false; }
     long long tsz = fileSize(tmp);
     if (!payloadSizeOk(tsz) || tsz != pk.size) { remove(tmp.c_str()); *err = "payload verify failed"; return false; }
+    {
+        std::string kind, verr;
+        if (!validatePayloadFileContent(tmp, tsz, &kind, &verr)) {
+            remove(tmp.c_str());
+            *err = verr.empty() ? std::string("payload verify failed") : verr;
+            return false;
+        }
+    }
+    // 3.6 P0-3：setBootwait 返回值必须检查；失败即中止（此时旧 payload 尚未替换）
+    if (!setBootwait("15")) {
+        remove(tmp.c_str());
+        *err = "set bootwait=15 failed (hekate_ipl.ini)";
+        return false;
+    }
+    if (fileExists(dst)) {
+        if (!copyFile(dst, dst + ".bak")) { remove(tmp.c_str()); *err = "backup dst failed"; return false; }
+    }
     if (rename(tmp.c_str(), dst.c_str()) != 0) {
         remove(dst.c_str());
-        if (rename(tmp.c_str(), dst.c_str()) != 0) { remove(tmp.c_str()); *err = "replace payload failed"; return false; }
+        if (rename(tmp.c_str(), dst.c_str()) != 0) {
+            if (fileExists(dst + ".bak")) copyFile(dst + ".bak", dst);
+            remove(tmp.c_str());
+            *err = "replace payload failed";
+            return false;
+        }
     }
-    setBootwait("15");     // 非致命：he Kate 菜单停 15 秒方便进 Tools
     return true;
 }
 
@@ -3858,6 +4148,10 @@ static bool rebootToPayloadNow(std::string* err)
     bool ferr = ferror(f) != 0;
     fclose(f);
     if (ferr || got == 0 || (long long)got != sz) { *err = "read payload failed"; return false; }
+    {
+        CorePayloadCheck pc = coreValidatePayload(g_rebootPayload, got, (size_t)IRAM_PAYLOAD_MAX_SIZE);
+        if (!pc.ok) { *err = pc.err.empty() ? std::string("payload invalid") : pc.err; return false; }
+    }
 
     Result rc = setsysInitialize();
     if (R_FAILED(rc)) { *err = "setsys " + hex32(rc); return false; }
@@ -3919,6 +4213,12 @@ static bool rebootToPayloadNow(std::string* err)
 static void doRebootConfirmed()
 {
     g_confirmReboot = false;
+    // 3.6 P0-3：后台任务未结束前禁止重启（MCP 请求也走这里兜底）
+    CoreRebootCheck gate = coreRebootPrecondition(jobIsActive(), g_jobThreadRunning.load());
+    if (!gate.ok) {
+        toast(std::string(L(S_RB_BUSY)) + (g_job.name.empty() ? std::string() : ("  " + g_job.name)));
+        return;
+    }
     std::string err;
     if (!preparePayloadFile(&err)) {
         toast(std::string(L(S_RB_PREP_FAIL)) + ": " + err);
@@ -3995,6 +4295,11 @@ static void drawAbout()
     fillRect(innerX, cy, innerW, 1, C_LINE);
     cy += 6;
 
+    // 3.6 P0-1：显式安全与 SHA-256 风险声明
+    cy = drawWrapped(innerX, cy, innerW, L(S_ABOUT_SECURITY), C_WARN) + 4;
+    fillRect(innerX, cy, innerW, 1, C_LINE);
+    cy += 6;
+
     cy = drawWrapped(innerX, cy, innerW, L(S_HELP), C_ACCENT) + 4;
     fillRect(innerX, cy, innerW, 1, C_LINE);
     cy += 6;
@@ -4058,7 +4363,7 @@ static void drawAbout()
     }
     drawFit(innerX, cy, innerW, L(S_UPDATE_SRC), C_TEXT);
     cy += 27;
-    drawFit(innerX, cy, innerW, L(S_TOUCH), C_DIM);
+    if (cy + 24 < y + h) drawFit(innerX, cy, innerW, L(S_TOUCH), C_DIM);
 }
 
 // ------------------------------------------------------------------ 详情面板
@@ -4525,10 +4830,22 @@ static void drawJobDialog()
     std::string ver = g_job.ver.empty() ? std::string("-") : g_job.ver;
     if (!ver.empty() && ver[0] != 'v' && ver[0] != 'V') ver = "v" + ver;
     std::string info = ver + "   ·   " + fmtKB(g_job.dlSize);
-    drawT(x + 108, y + 118, info, C_TEXT);
+    drawT(x + 108, y + 104, info, C_TEXT);
+
+    std::string shaLine;
+    if (!g_job.sha256.empty()) {
+        shaLine = std::string("SHA-256: ") + shortSha(g_job.sha256);
+        if (!g_job.expectedSha256.empty()) shaLine += "  ✓";
+        else shaLine += "  (local)";
+    } else if (g_job.expectedSha256.empty()) {
+        shaLine = "SHA-256: not provided by upstream (risk)";
+    } else {
+        shaLine = std::string("SHA-256: ") + shortSha(g_job.expectedSha256);
+    }
+    drawFit(x + 108, y + 130, pw - 144, shaLine, g_job.expectedSha256.empty() ? C_WARN : C_ACCENT);
 
     std::string route = std::string(L(S_BG_SOURCE)) + ": " + sourceLabel(g_job.source);
-    drawT(x + 36, y + 158, route, C_ACCENT);
+    drawT(x + 36, y + 160, route, C_ACCENT);
 
     drawWrapped(x + 36, y + 198, pw - 72, L(S_DL_LATER_HINT), C_DIM);
 
@@ -5294,6 +5611,7 @@ int main(int argc, char** argv)
     netReloadConfig();
     mcpSetRoot(ROOT);
     mcpSetSystem("23.6.0", "Nintendo Switch (generic)");
+    mcpSetRebootGate(rebootGateCb);
 
     loadVerCache();   // 上次在线检测到的最新版本（离线兜底），随后后台实时刷新
     scanCard();
