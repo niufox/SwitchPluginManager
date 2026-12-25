@@ -37,6 +37,8 @@ void mcpToggleReadOnly();
 bool mcpTakeRebootRequest();                  // 主线程轮询：MCP 请求重启到 hekate
 // 主线程周期调用：更新给 MCP 工具使用的诊断快照
 void mcpUpdateSnapshot(const std::string& diagText, const std::string& fixText);
+// 3.6 P0-3：主程序设置重启门禁；返回 false 表示当前禁止重启（后台任务进行中）
+void mcpSetRebootGate(bool (*fn)(std::string* reason));
 
 // 纯逻辑入口（宿主单测 / socket 线程共用）
 std::string mcpHttpHandle(const std::string& method, const std::string& target, const std::string& headers,

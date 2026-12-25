@@ -404,6 +404,7 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
     /* S_BAK_NOTE */   { "旧文件备份在 switch/PluginManager/backup/", "Old files backed up in switch/PluginManager/backup/", "Старые файлы в switch/PluginManager/backup/" },
     /* S_EMPTY_HINT */ { "到「推荐」页按 A 查看并安装必装组件", "Open the Recommend tab and press A to install essentials", "Откройте «Рекоменд.» и установите обязательные компоненты" },
     /* S_RB_MODEL */   { "该机型不支持重启到 payload（仅 Erista / Mariko）", "This model cannot reboot to payload (Erista / Mariko only)", "Эта модель не поддерживает перезагрузку в payload" },
+    /* S_RB_BUSY */    { "后台任务进行中，结束后才能重启", "Background job running; reboot blocked until it finishes", "Фоновая задача выполняется, перезагрузка недоступна" },
     /* S_LEVEL_INFO */ { "参考", "info", "справка" },
     /* S_HINT_BOOT */{ "A 重启到 hekate   X 仅准备不重启   Y 语言",
                          "A reboot to hekate   X prepare only   Y language",
@@ -642,6 +643,9 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
     /* S_MCP_AUTH_NOTE */ { "首次运行已自动生成访问令牌（config.ini 的 mcp_token）；清空该值才会免鉴权",
                     "A random access token is generated on first run (mcp_token in config.ini); clear it to disable auth",
                     "При первом запуске создан токен доступа (mcp_token в config.ini); очистите его, чтобы отключить проверку" },
+    /* S_ABOUT_SECURITY */ { "安全声明：HTTPS 使用内置根证书校验并隔离跨源重定向；若上游 Release 未提供 SHA-256，本程序下载后仅本地计算并记录，无法证明文件来源，请自行评估风险。",
+                    "Security: HTTPS uses embedded root CAs and strips credentials on cross-origin redirects. If upstream releases provide no SHA-256, the hash is computed and recorded locally only; it does not prove provenance. Assess the risk yourself.",
+                    "Безопасность: HTTPS проверяется по встроенным корневым сертификатам, учётные данные снимаются при межсайтовых редиректах. Если SHA-256 не указан издателем, хеш вычисляется и сохраняется только локально и не доказывает происхождение файла." },
     /* S_HINT_REC */ { "L/R 标签  ↑/↓ 选择  A 详情  X 检查更新  Y 筛选  ZR 搜索  ZL 套餐",
                        "L/R tabs  ↑/↓ move  A open  X check  Y filter  ZR search  ZL presets",
                        "L/R вкладки  ↑/↓  A открыть  X проверка  Y фильтр  ZR поиск  ZL наборы" },
@@ -652,6 +656,6 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
 };
 
 
-static_assert((int)S_COUNT == 247, "SZ enum count changed: update strings.cpp");
+static_assert((int)S_COUNT == 249, "SZ enum count changed: update strings.cpp");
 static_assert(sizeof(SZ) / sizeof(SZ[0]) == (size_t)S_COUNT, "SZ rows != S_COUNT");
 static_assert(sizeof(kDb) / sizeof(kDb[0]) == 28, "kDb count changed");

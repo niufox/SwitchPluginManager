@@ -53,6 +53,13 @@ static std::string callTool(const std::string& name, const std::string& args)
     return mcpHandleRpcBody("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"" + name + "\",\"arguments\":" + args + "}}", "test");
 }
 
+static bool rebootGateBusy(std::string* why)
+{
+    if (why) *why = "background job is still running";
+    return false;
+}
+static bool rebootGateIdle(std::string*) { return true; }
+
 int main()
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -254,6 +261,19 @@ int main()
     check(status == 200 && has(resp, "Switch Plugin Manager MCP") && has(resp, "sd_write_file"), "GET / status page lists tools");
     resp = mcpHttpHandle("POST", "/mcp", "Authorization: Bearer secret\r\n", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", &status, &ct, &extra);
     check(status == 202 && resp.empty(), "notification -> 202 Accepted, empty body");
+
+    printf("== reboot gate (P0-3) ==\n");
+    mcpSetConfigForTest(18803, "secret", false, true);
+    mcpSetRebootGate(rebootGateBusy);
+    r = callTool("reboot_to_hekate", "{}");
+    check(has(r, "\"isError\":true") && has(r, "reboot refused"), "reboot blocked while background job active");
+    check(!mcpTakeRebootRequest(), "blocked reboot does not queue request");
+    mcpSetRebootGate(rebootGateIdle);
+    r = callTool("reboot_to_hekate", "{}");
+    check(has(r, "\"ok\":true") && has(r, "\"queued\":true"), "reboot accepted when gate allows");
+    check(mcpTakeRebootRequest(), "allowed reboot queues main-thread request");
+    check(!mcpTakeRebootRequest(), "queued reboot consumed once");
+    mcpSetRebootGate(nullptr);
 
     printf("== real socket smoke test ==\n");
     mcpSetRoot(rootA);

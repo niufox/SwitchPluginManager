@@ -84,6 +84,29 @@ int main()
     CHECK(netCleanTag("V3.1.0-beta") == "3.1.0", "clean V + suffix");
     CHECK(netCleanTag("release-1.2") == "1.2", "clean prefix");
 
+    // 7) 3.6 P0-1：GitHub release digest（sha256:<hex>）与 sidecar 资产解析
+    {
+        const char* js =
+            "{\"tag_name\":\"v1.2.3\",\"assets\":["
+            "{\"name\":\"plugin.zip\",\"browser_download_url\":\"https://github.com/o/r/releases/download/v1.2.3/plugin.zip\","
+            "\"size\":1234,\"digest\":\"sha256:0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef\"},"
+            "{\"name\":\"plugin.zip.sha256\",\"browser_download_url\":\"https://github.com/o/r/releases/download/v1.2.3/plugin.zip.sha256\","
+            "\"size\":80},"
+            "{\"name\":\"bad.zip\",\"browser_download_url\":\"https://github.com/o/r/releases/download/v1.2.3/bad.zip\","
+            "\"digest\":\"sha256:not-a-hash\"}"
+            "]}";
+        ReleaseInfo r;
+        CHECK(ghParseRelease(js, &r), "digest json parses");
+        CHECK(r.assets.size() == 3, "digest assets count");
+        if (r.assets.size() == 3) {
+            CHECK(r.assets[0].sha256 == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                  "digest normalized to lowercase sha256");
+            CHECK(r.assets[1].sha256.empty(), "no digest -> empty sha256");
+            CHECK(r.assets[1].name == "plugin.zip.sha256", "sidecar asset name parsed");
+            CHECK(r.assets[2].sha256.empty(), "invalid digest ignored");
+        }
+    }
+
     printf("net_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
