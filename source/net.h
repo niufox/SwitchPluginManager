@@ -70,4 +70,13 @@ struct NetStatus {
     std::string configPath;
     std::string mirrorList;   // 逗号分隔的已启用镜像主机名
 };
+// 3.6：把内置根证书包原子落盘到 <root>/switch/PluginManager/ca_bundle.pem。
+// 供对时工具的 HTTPS Date 回退复用（与 API/下载使用同一份 CA，失败关闭）。
+bool netEnsureCaBundle(std::string* pathOut, std::string* err);
+
+// 3.6：对时工具用 HTTPS HEAD 请求取 Date 头（复用 applyTlsOpts 的 CA / VERIFYPEER / VERIFYHOST）。
+// 只允许 https；rc 失败时返回 false，err 给出 curl 错误类型；不对外暴露裸错误码。
+bool netFetchHttpsDate(const char* url, std::string* dateHeader, std::string* err,
+                       int* curlCode = nullptr);
+
 void netGetStatus(NetStatus* out);

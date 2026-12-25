@@ -1283,3 +1283,81 @@ bool netDownload(const std::string& url, const std::string& dest,
     if (err) *err = log.empty() ? "download failed" : ("all sources failed: " + log);
     return false;
 }
+
+// ------------------------------------------------------------------ 3.6 对时工具：CA 包复用 + HTTPS Date 回退
+bool netEnsureCaBundle(std::string* pathOut, std::string* err)
+{
+    return ensureCaBundle(pathOut, err);
+}
+
+static size_t tsDateHdrCb(char* buf, size_t sz, size_t n, void* ud)
+{
+    size_t len = sz * n;
+    std::string* s = (std::string*)ud;
+    if (s->size() < 16384) s->append(buf, len);
+    return len;
+}
+
+static size_t tsDateBodyCb(char* buf, size_t sz, size_t n, void* ud)
+{
+    (void)buf; (void)ud;
+    return sz * n;   // HEAD 无 body，仍提供回调以丢弃任何意外数据
+}
+
+bool netFetchHttpsDate(const char* url, std::string* dateHeader, std::string* err, int* curlCode)
+{
+    if (dateHeader) dateHeader->clear();
+    if (err) err->clear();
+    if (curlCode) *curlCode = 0;
+    std::string uerr;
+    if (!url || !coreUrlAllowed(url, &uerr) || lowerStr(url).compare(0, 8, "https://") != 0) {
+        if (err) *err = "blocked url (https only)";
+        return false;
+    }
+    CURL* h = curl_easy_init();
+    if (!h) { if (err) *err = "curl init failed"; return false; }
+    std::string headers;
+    curl_easy_setopt(h, CURLOPT_URL, url);
+    curl_easy_setopt(h, CURLOPT_NOBODY, 1L);          // HEAD：只取响应头
+    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, tsDateHdrCb);
+    curl_easy_setopt(h, CURLOPT_HEADERDATA, &headers);
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, tsDateBodyCb);
+    curl_easy_setopt(h, CURLOPT_TIMEOUT, 8L);
+    curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(h, CURLOPT_USERAGENT, kUA);
+    if (!applyTlsOpts(h, &uerr)) {                   // 3.6 P0：CA/VERIFYPEER/VERIFYHOST 失败关闭
+        curl_easy_cleanup(h);
+        if (err) *err = uerr;
+        return false;
+    }
+    CURLcode rc = curl_easy_perform(h);
+    long code = 0;
+    curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(h);
+    if (curlCode) *curlCode = (int)rc;
+    if (rc != CURLE_OK) {
+        if (err) *err = curlErrText(rc);
+        return false;
+    }
+    if (code < 200 || code >= 400) {
+        if (err) *err = "bad HTTP status";
+        return false;
+    }
+    // 大小写不敏感抓 Date: 行；解析（IMF-fixdate / RFC 850 / asctime）留给 timesync.cpp 纯函数
+    size_t p = 0;
+    while (p < headers.size()) {
+        size_t e = headers.find('\n', p);
+        if (e == std::string::npos) e = headers.size();
+        std::string line = trim(headers.substr(p, e - p));
+        p = e + 1;
+        if (line.size() >= 6 && lowerStr(line.substr(0, 5)) == "date:") {
+            std::string v = trim(line.substr(5));
+            if (!v.empty()) {
+                if (dateHeader) *dateHeader = v;
+                return true;
+            }
+        }
+    }
+    if (err) *err = "no Date header";
+    return false;
+}
