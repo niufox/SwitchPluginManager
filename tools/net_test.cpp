@@ -84,6 +84,53 @@ int main()
     CHECK(netCleanTag("V3.1.0-beta") == "3.1.0", "clean V + suffix");
     CHECK(netCleanTag("release-1.2") == "1.2", "clean prefix");
 
+    // 7) 全部 JSON 转义 + 代理/非法 Unicode + 原始控制字符拒绝
+    {
+        const char* js = "{\"tag_name\":\"v1.0\",\"body\":\"a\\/b\\\\c\\\"d\\be\\ff\\ng\\rh\\ti\"}";
+        ReleaseInfo r;
+        CHECK(ghParseRelease(js, &r), "all escapes parse");
+        CHECK(r.body == std::string("a/b\\c\"d\be\ff\ng\rh\ti"), "all escapes decoded");
+    }
+    {
+        const char* js = "{\"tag_name\":\"v1.0\",\"body\":\"\\uD800\"}";
+        ReleaseInfo r;
+        CHECK(ghParseRelease(js, &r), "lone high surrogate parses");
+        CHECK(r.body == "\xef\xbf\xbd", "lone surrogate -> U+FFFD");
+    }
+    {
+        const char* js = "{\"tag_name\":\"v1.0\",\"body\":\"a\x01" "b\"}";
+        ReleaseInfo r;
+        CHECK(!ghParseRelease(js, &r), "raw control char in string rejected");
+    }
+
+    // 8) 严格性：尾随垃圾拒绝、尾随空白接受、缺失 tag_name、过深嵌套
+    {
+        ReleaseInfo r;
+        CHECK(!ghParseRelease("{\"tag_name\":\"v1.0\"} garbage", &r), "trailing garbage rejected");
+        CHECK(!ghParseRelease("{\"tag_name\":\"v1.0\"}{\"x\":1}", &r), "second json value rejected");
+        CHECK(ghParseRelease("{\"tag_name\":\"v1.0\"}  \n\t", &r), "trailing whitespace accepted");
+        CHECK(!ghParseRelease("{\"assets\":[]}", &r), "missing tag_name rejected");
+        CHECK(!r.ok && !r.err.empty(), "missing tag_name sets error");
+    }
+    {
+        std::string js = "{\"tag_name\":\"v1.0\",\"x\":";
+        for (int i = 0; i < 70; i++) js += "[";
+        for (int i = 0; i < 70; i++) js += "]";
+        js += "}";
+        ReleaseInfo r;
+        CHECK(!ghParseRelease(js, &r), "nesting > 64 rejected");
+    }
+
+    // 9) body 按 UTF-8 字符边界截断到 400 字节内
+    {
+        std::string js = "{\"tag_name\":\"v1.0\",\"body\":\"";
+        for (int i = 0; i < 150; i++) js += "\\u4e2d";
+        js += "\"}";
+        ReleaseInfo r;
+        CHECK(ghParseRelease(js, &r), "long unicode body parses");
+        CHECK(r.body.size() <= 400 && r.body.size() % 3 == 0, "body truncated at UTF-8 boundary");
+    }
+
     printf("net_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

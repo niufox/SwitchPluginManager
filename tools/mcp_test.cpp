@@ -47,6 +47,26 @@ static std::string readFile(const std::string& p)
     while ((n = fread(b, 1, sizeof(b), f)) > 0) s.append(b, n);
     fclose(f); return s;
 }
+static std::string unescapeQuotes(const std::string& s)
+{
+    std::string u;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '\\' && i + 1 < s.size() && s[i + 1] == '"') { u += '"'; i++; }
+        else u += s[i];
+    }
+    return u;
+}
+static std::string strField(const std::string& resp, const char* key)
+{
+    std::string u = unescapeQuotes(resp);
+    std::string pat = std::string("\"") + key + "\":\"";
+    size_t p = u.find(pat);
+    if (p == std::string::npos) return "";
+    p += pat.size();
+    size_t e = u.find('"', p);
+    if (e == std::string::npos) return "";
+    return u.substr(p, e - p);
+}
 
 static std::string callTool(const std::string& name, const std::string& args)
 {
@@ -223,6 +243,41 @@ int main()
     r = callTool("sd_rename", "{\"src\":\"switch/PluginManager/data/bin2.bin\",\"dst\":\"switch/PluginManager/data/bin3.bin\"}");
     check(has(r, "\"ok\":true") && readFile(rootB + "/switch/PluginManager/data/bin3.bin").size() == 4, "sd_rename alias works");
 
+    printf("== regressions: self move/restore, mkdir-on-file, backup uniqueness ==\n");
+    {
+        writeFile(rootB + "/switch/PluginManager/data/self.txt", "keepme");
+        r = callTool("sd_move", "{\"src\":\"switch/PluginManager/data/self.txt\",\"dst\":\"switch/PluginManager/data/self.txt\"}");
+        check(has(r, "\"isError\":true") && readFile(rootB + "/switch/PluginManager/data/self.txt") == "keepme",
+              "sd_move src==dst refused and keeps file");
+        r = callTool("sd_rename", "{\"src\":\"switch/PluginManager/data/self.txt\",\"dst\":\"./switch/PluginManager/data/self.txt\"}");
+        check(has(r, "\"isError\":true") && readFile(rootB + "/switch/PluginManager/data/self.txt") == "keepme",
+              "sd_rename normalized src==dst refused and keeps file");
+        r = callTool("sd_delete", "{\"path\":\"switch/PluginManager/data/self.txt\"}");
+        std::string sp = strField(r, "moved_to_trash");
+        check(!sp.empty() && readFile(rootB + "/" + sp) == "keepme", "delete before self-restore test");
+        r = callTool("sd_restore", "{\"trash_path\":\"" + sp + "\",\"dest\":\"" + sp + "\"}");
+        check(has(r, "\"isError\":true") && readFile(rootB + "/" + sp) == "keepme",
+              "sd_restore dest==trash item refused and keeps trash copy");
+
+        writeFile(rootB + "/switch/PluginManager/data/mkfile", "notadir");
+        r = callTool("sd_mkdir", "{\"path\":\"switch/PluginManager/data/mkfile\"}");
+        check(has(r, "\"isError\":true"), "sd_mkdir on existing regular file fails");
+        r = callTool("sd_mkdir", "{\"path\":\"switch/PluginManager/data/mkfile/sub\"}");
+        check(has(r, "\"isError\":true"), "sd_mkdir under regular file fails");
+        check(readFile(rootB + "/switch/PluginManager/data/mkfile") == "notadir", "mkdir failure leaves file intact");
+
+        writeFile(rootB + "/switch/PluginManager/data/collide.txt", "v0");
+        r = callTool("sd_write_file", "{\"path\":\"switch/PluginManager/data/collide.txt\",\"content\":\"v1\",\"mode\":\"overwrite\"}");
+        std::string b1 = strField(r, "backup");
+        r = callTool("sd_write_file", "{\"path\":\"switch/PluginManager/data/collide.txt\",\"content\":\"v2\",\"mode\":\"overwrite\"}");
+        std::string b2 = strField(r, "backup");
+        check(!b1.empty() && !b2.empty() && b1 != b2, "rapid overwrites use distinct backup paths");
+        if (!b1.empty() && !b2.empty()) {
+            check(readFile(rootB + "/" + b1) == "v0", "first backup keeps v0");
+            check(readFile(rootB + "/" + b2) == "v1", "second backup keeps v1");
+        }
+    }
+
     printf("== diagnostics snapshot tools ==\n");
     mcpUpdateSnapshot("PluginManager diagnostics (1 items): [OK] test", "FIXTXT-BODY");
     r = callTool("diag_summary", "{}");
@@ -248,6 +303,24 @@ int main()
     check(has(ct, "application/json"), "Accept both JSON+SSE -> JSON");
     resp = mcpHttpHandle("POST", "/mcp", "Origin: http://evil.example\r\n", body, &status, &ct, &extra);
     check(status == 403, "foreign Origin -> 403");
+    resp = mcpHttpHandle("POST", "/mcp", "Origin: http://192.168.1.50.evil.com\r\nAuthorization: Bearer secret\r\n", body, &status, &ct, &extra);
+    check(status == 403, "Origin prefix suffix bypass (ip.evil.com) -> 403");
+    resp = mcpHttpHandle("POST", "/mcp", "Origin: http://localhost.evil.com\r\nAuthorization: Bearer secret\r\n", body, &status, &ct, &extra);
+    check(status == 403, "Origin prefix suffix bypass (localhost.evil.com) -> 403");
+    resp = mcpHttpHandle("POST", "/mcp", "Origin: http://127.0.0.1.evil.example\r\nAuthorization: Bearer secret\r\n", body, &status, &ct, &extra);
+    check(status == 403, "Origin prefix suffix bypass (127.0.0.1.evil) -> 403");
+    resp = mcpHttpHandle("POST", "/mcp", "Origin: http://192.168.1.50:18803\r\nAuthorization: Bearer secret\r\n", body, &status, &ct, &extra);
+    check(status == 200, "exact ip Origin -> allowed");
+    resp = mcpHttpHandle("POST", "/mcp", "Origin: http://localhost:3000\r\nAuthorization: Bearer secret\r\n", body, &status, &ct, &extra);
+    check(status == 200, "localhost Origin -> allowed");
+    mcpSetConfigForTest(18803, "MiXeD123", false, false);
+    resp = mcpHttpHandle("POST", "/mcp", "Authorization: Bearer MiXeD123\r\n", body, &status, &ct, &extra);
+    check(status == 200, "Bearer token preserves case");
+    resp = mcpHttpHandle("POST", "/mcp", "Authorization: Bearer mixed123\r\n", body, &status, &ct, &extra);
+    check(status == 401, "Bearer token wrong case -> 401");
+    resp = mcpHttpHandle("POST", "/mcp?key=MiXeD123", "", body, &status, &ct, &extra);
+    check(status == 200, "?key= token preserves case");
+    mcpSetConfigForTest(18803, "secret", false, false);
     resp = mcpHttpHandle("GET", "/mcp", "", "", &status, &ct, &extra);
     check(status == 405, "GET /mcp -> 405");
     resp = mcpHttpHandle("GET", "/", "", "", &status, &ct, &extra);

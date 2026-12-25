@@ -33,3 +33,7 @@ bool coreShouldAutoRefresh(long long now, long long lastUpdAt, long long lastAtt
 
 // 字节数格式化（纯逻辑，便于单测）
 std::string coreFmtSize(unsigned long long b);
+
+// 资产文件名安全检查：只接受纯文件名，拒绝路径分隔符、盘符、..、控制字符。
+// 用于把 GitHub release / 镜像返回的 asset.name 挡在落盘路径之外。
+bool coreSafeAssetName(const std::string& name);

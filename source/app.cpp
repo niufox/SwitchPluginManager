@@ -1420,6 +1420,10 @@ static void stopUpdThreadAndJoin()
 // ------------------------------------------------------------------ 检查更新（手动 X：同步刷新全部推荐插件 + 本体）
 static void checkUpdates()
 {
+    if (jobIsActive() || g_jobThreadRunning) {
+        toast(std::string(L(S_BG_BUSY)) + (g_job.name.empty() ? std::string("-") : g_job.name));
+        return;
+    }
     stopUpdThreadAndJoin();
     if (!netInit()) { toast(L(S_NETFAIL)); return; }
     netResetRateLimit();
@@ -1499,6 +1503,7 @@ static bool pickAsset(const DbEntry& e, const ReleaseInfo& ri, AssetInfo* out)
     // 1) 名字含 hint 的 zip（保留完整目录结构里的语言包等附加文件）
     if (!hint.empty()) {
         for (size_t i = 0; i < ri.assets.size(); i++) {
+            if (!coreSafeAssetName(ri.assets[i].name)) continue;
             std::string n = toLower(ri.assets[i].name);
             if (isZip(n) && n.find(hint) != std::string::npos) { *out = ri.assets[i]; return true; }
         }
@@ -1506,16 +1511,19 @@ static bool pickAsset(const DbEntry& e, const ReleaseInfo& ri, AssetInfo* out)
     // 2) 名字含 hint 的 ovl / nro 直链
     if (!hint.empty()) {
         for (size_t i = 0; i < ri.assets.size(); i++) {
+            if (!coreSafeAssetName(ri.assets[i].name)) continue;
             std::string n = toLower(ri.assets[i].name);
             if (isBin(n) && n.find(hint) != std::string::npos) { *out = ri.assets[i]; return true; }
         }
     }
     // 3) 任意 ovl / nro 直链
     for (size_t i = 0; i < ri.assets.size(); i++) {
+        if (!coreSafeAssetName(ri.assets[i].name)) continue;
         if (isBin(ri.assets[i].name)) { *out = ri.assets[i]; return true; }
     }
     // 4) 任意 zip（排除源码包 / latest.zip）
     for (size_t i = 0; i < ri.assets.size(); i++) {
+        if (!coreSafeAssetName(ri.assets[i].name)) continue;
         if (isZip(ri.assets[i].name)) { *out = ri.assets[i]; return true; }
     }
     return false;
@@ -1746,6 +1754,7 @@ static bool fixFetchAtmosAsset(bool wantZip, NetCallbacks* cb, std::string* loca
     AssetInfo pick;
     bool found = false;
     for (size_t i = 0; i < ri.assets.size() && !found; i++) {
+        if (!coreSafeAssetName(ri.assets[i].name)) continue;
         std::string n = toLower(ri.assets[i].name);
         if (wantZip) {
             if (!endsWith(n, ".zip") || n.find("source") != std::string::npos) continue;
@@ -1978,11 +1987,13 @@ static void jobEntry(void* arg)
 
         AssetInfo a;
         if (!pickAsset(e, ri, &a)) { jobFail(2, "no asset"); return; }
+        if (!coreSafeAssetName(a.name)) { jobFail(2, "unsafe asset name"); return; }
         g_job.assetName = a.name;
         g_job.assetUrl = a.url;
         assetName = a.name;
 
         std::string dir = cacheDirOf(di);
+        mkdirP(dir);   // 3.6：首次安装 / 缓存目录缺失时必须先建目录，否则 fopen(.part) 必失败
         std::string path = dir + "/" + a.name;
         bool cachedOk = false;
         if (fileExists(path)) {
@@ -3874,6 +3885,7 @@ static bool rebootToPayloadNow(std::string* err)
     }
 
     bool spsmOk = false, bpcOk = false;
+    bool smExited = false;
     if (can) {
         rc = spsmInitialize();
         if (R_FAILED(rc)) { *err = "spsm " + hex32(rc); can = false; }
@@ -3885,6 +3897,7 @@ static bool rebootToPayloadNow(std::string* err)
     }
     if (can) {
         smExit();   // 连接 bpc:ams 前必须退出 sm 会话
+        smExited = true;
 
         Handle h = 0;
         rc = svcConnectToNamedPort(&h, "bpc:ams");
@@ -3905,14 +3918,13 @@ static bool rebootToPayloadNow(std::string* err)
             *err = "shutdown returned";
         } else {
             *err = "shutdown " + hex32(rc);
-            if (bpcOk) bpcRebootSystem();   // payload 已设置，尝试 bpc 兜底
         }
     }
 
     if (bpcOk) bpcExit();
     if (spsmOk) spsmExit();
     setsysExit();
-    smInitialize();   // 失败返回 UI：恢复 sm 会话，避免后续联网等功能不可用
+    if (smExited) smInitialize();   // 失败返回 UI：恢复 sm 会话，避免后续联网等功能不可用
     return false;
 }
 
@@ -5293,7 +5305,7 @@ int main(int argc, char** argv)
     netSetRoot(ROOT);
     netReloadConfig();
     mcpSetRoot(ROOT);
-    mcpSetSystem("23.6.0", "Nintendo Switch (generic)");
+    mcpSetSystem(g_fw, "Nintendo Switch (generic)");
 
     loadVerCache();   // 上次在线检测到的最新版本（离线兜底），随后后台实时刷新
     scanCard();

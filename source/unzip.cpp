@@ -63,8 +63,11 @@ static bool badName(const std::string& raw)
     if (raw[0] == '/') return true;
     if (raw.find('\\') != std::string::npos) return true;
     if (raw.find(':') != std::string::npos) return true;
-    if (raw.find("__MACOSX/") != std::string::npos) return true;
-    if (raw.find(".DS_Store") != std::string::npos) return true;
+    std::string low = raw;
+    for (size_t i = 0; i < low.size(); i++)
+        if (low[i] >= 'A' && low[i] <= 'Z') low[i] = (char)(low[i] - 'A' + 'a');
+    if (low.find("__macosx/") != std::string::npos) return true;
+    if (low.find(".ds_store") != std::string::npos) return true;
 
     size_t start = 0;
     while (start <= raw.size()) {
@@ -90,7 +93,7 @@ static bool endsWithSlash(const std::string& s) { return !s.empty() && s[s.size(
 
 static std::string stripRoot(const std::string& name, const std::string& root)
 {
-    if (!root.empty() && name.size() > root.size() && name.compare(0, root.size(), root) == 0)
+    if (!root.empty() && name.size() >= root.size() && name.compare(0, root.size(), root) == 0)
         return name.substr(root.size());
     return name;
 }
@@ -176,6 +179,7 @@ bool zipExtract(const std::string& zipPath, const std::string& destRoot, UnzipRe
 
     std::vector<uint8_t> inbuf(65536), outbuf(65536);
     int okFiles = 0, okDirs = 0, skipped = skipped0, backed = 0;
+    std::vector<std::string> backedRels;   // 同一 zip 内重复条目只备份最初旧文件一次
 
     for (size_t n = 0; n < ents.size(); n++) {
         const ZipEntry& e = ents[n];
@@ -209,10 +213,13 @@ bool zipExtract(const std::string& zipPath, const std::string& destRoot, UnzipRe
 
         // 覆盖前备份旧文件（可回滚）
         if (!backupRoot.empty() && existsFile(target)) {
-            std::string bak = backupRoot + "/" + rel;
-            mkpath(bak);
-            if (copyRaw(target, bak)) backed++;
-            else { skipped++; continue; }   // 备份失败就不覆盖
+            bool alreadyBacked = std::find(backedRels.begin(), backedRels.end(), rel) != backedRels.end();
+            if (!alreadyBacked) {
+                std::string bak = backupRoot + "/" + rel;
+                mkpath(bak);
+                if (copyRaw(target, bak)) { backed++; backedRels.push_back(rel); }
+                else { skipped++; continue; }   // 备份失败就不覆盖
+            }
         }
 
         std::string tmp = target + ".pmtmp";

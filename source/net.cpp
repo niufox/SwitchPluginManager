@@ -177,8 +177,19 @@ static bool setConfigValue(const std::string& path, const std::string& key, cons
     size_t wr = fwrite(out.data(), 1, out.size(), o);
     bool ok = (wr == out.size()) && fflush(o) == 0 && fclose(o) == 0;
     if (!ok) { remove(tmp.c_str()); return false; }
-    // POSIX rename 会原子覆盖目标：先删原文件再 rename 一旦失败会丢配置，这里直接覆盖
+    // POSIX rename 会原子覆盖目标；Switch FAT 上目标存在时 rename 可能失败，
+    // 失败后再走「保留旧内容 → remove → rename → 失败则写回旧内容」的兜底。
     if (rename(tmp.c_str(), path.c_str()) == 0) return true;
+    remove(path.c_str());
+    if (rename(tmp.c_str(), path.c_str()) == 0) return true;
+    if (!content.empty()) {
+        FILE* rf = fopen(path.c_str(), "wb");
+        if (rf) {
+            fwrite(content.data(), 1, content.size(), rf);
+            fflush(rf);
+            fclose(rf);
+        }
+    }
     remove(tmp.c_str());
     return false;
 }
@@ -344,13 +355,16 @@ static bool isCancelled(const NetCallbacks* cb)
 static bool netInitImpl()
 {
     if (g_inited) return g_ok;
-    g_inited = true;
     nifmInitialize(NifmServiceType_User);
     socketInitializeDefault();
     if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
         g_ok = false;
+        socketExit();          // 逆序回滚，允许下次重试
+        nifmExit();
+        g_inited = false;
         return false;
     }
+    g_inited = true;
     g_ok = true;
     return true;
 }

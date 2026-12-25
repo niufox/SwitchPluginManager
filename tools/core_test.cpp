@@ -89,6 +89,21 @@ int main()
     CHECK(coreFmtSize(2048) == "2 KB", "fmt KB");
     CHECK(coreFmtSize(1536ULL * 1024ULL) == "1.5 MB", "fmt MB");
 
+    // ---- coreSafeAssetName：只接受纯文件名，挡住路径穿越/盘符/控制字符
+    CHECK(coreSafeAssetName("Ultrahand-Overlay.zip"), "asset normal name");
+    CHECK(coreSafeAssetName("sys-con_v0.6.5.nro"), "asset dots/underscore");
+    CHECK(coreSafeAssetName("中文 包.zip"), "asset utf8/space");
+    CHECK(!coreSafeAssetName(""), "asset empty rejected");
+    CHECK(!coreSafeAssetName("."), "asset dot rejected");
+    CHECK(!coreSafeAssetName(".."), "asset dotdot rejected");
+    CHECK(!coreSafeAssetName("../evil.zip"), "asset parent traversal rejected");
+    CHECK(!coreSafeAssetName("a/../../evil.zip"), "asset nested traversal rejected");
+    CHECK(!coreSafeAssetName("dir/file.zip"), "asset slash rejected");
+    CHECK(!coreSafeAssetName("dir\\file.zip"), "asset backslash rejected");
+    CHECK(!coreSafeAssetName("C:evil.zip"), "asset drive colon rejected");
+    CHECK(!coreSafeAssetName("bad\x01.zip"), "asset control char rejected");
+    CHECK(!coreSafeAssetName(std::string(256, 'a') + ".zip"), "asset too long rejected");
+
     // ---- presetResolveKeys
     {
         const char* const keys[] = { "420000000000000B", "nope", "ovlmenu.ovl", nullptr };

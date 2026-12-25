@@ -286,12 +286,13 @@ static std::string baseDir(const std::string& root) { return root + "/switch/Plu
 
 static std::string tsNow()
 {
+    static std::atomic<unsigned long long> seq(0);
     time_t t = time(nullptr);
     struct tm tmv;
     localtime_r(&t, &tmv);
     char b[32];
     strftime(b, sizeof(b), "%Y%m%d-%H%M%S", &tmv);
-    return b;
+    return std::string(b) + "-" + std::to_string(seq.fetch_add(1));
 }
 static std::string clockNow()
 {
@@ -951,7 +952,7 @@ static ToolResult toolMkdir(const MJ* args)
     std::string root, rel, abs, err;
     if (!resolveWrite(args, "path", root, rel, abs, err)) return errText(err);
     if (isDirOf(abs)) return okText("{\"ok\":true,\"path\":" + jq(rel) + ",\"created\":false,\"note\":\"already exists\"}");
-    if (!mkdirsP(abs)) return errText("创建目录失败 / mkdir failed: " + rel);
+    if (!mkdirsP(abs) || !isDirOf(abs)) return errText("创建目录失败 / mkdir failed: " + rel);
     return okText("{\"ok\":true,\"path\":" + jq(rel) + ",\"created\":true}");
 }
 
@@ -962,6 +963,7 @@ static ToolResult toolMove(const MJ* args, bool isRename)
     if (!resolveWrite(args, "src", root, relS, absS, err)) return errText("src: " + err);
     if (!resolveWrite(args, "dst", root, relD, absD, err)) return errText("dst: " + err);
     if (fileSizeOf(absS) < 0) return errText("源文件不存在 / source not found: " + relS);
+    if (absS == absD) return errText("src 和 dst 相同 / source and destination are the same path");
     std::string bak, bak2;
     if (fileSizeOf(absD) >= 0 || isDirOf(absD)) {
         if (!backupForMcp(root, relD, &bak, &bak2, err)) return errText(err);
@@ -1029,6 +1031,7 @@ static ToolResult toolRestore(const MJ* args)
     if (f == "emummc" || f == "nintendo") return errText("access denied: cannot restore into /Nintendo/** or /emuMMC/**");
     std::string srcAbs = absOf(root, rel), dstAbs = absOf(root, dstRel);
     if (fileSizeOf(srcAbs) < 0 && !isDirOf(srcAbs)) return errText("回收站中找不到该文件 / trash item not found: " + rel);
+    if (srcAbs == dstAbs) return errText("dest 指向回收站自身 / destination is the trash item itself");
     std::string bak, bak2;
     if (fileSizeOf(dstAbs) >= 0 || isDirOf(dstAbs)) {
         if (!backupForMcp(root, dstRel, &bak, &bak2, err)) return errText(err);
@@ -1320,15 +1323,19 @@ std::string mcpHandleRpcBody(const std::string& body, const std::string& clientI
 static std::string headerVal(const std::string& headers, const std::string& name)
 {
     std::string l = lowerStr(headers);
-    std::string key = "\n" + lowerStr(name) + ":";
+    std::string nm = lowerStr(name);
+    std::string key = "\n" + nm + ":";
     size_t p = l.find(key);
+    size_t st = 0;
     if (p == std::string::npos) {
-        if (startsWith(l, lowerStr(name) + ":")) p = 0;
-        else return "";
+        if (!startsWith(l, nm + ":")) return "";
+        st = nm.size() + 1;
+    } else {
+        st = p + key.size();
     }
-    size_t st = (p == 0) ? l.find(':') + 1 : p + key.size();
     size_t en = l.find('\n', st);
-    std::string v = (en == std::string::npos) ? l.substr(st) : l.substr(st, en - st);
+    // 用原始 headers 截取值，保留 Authorization token 等大小写
+    std::string v = (en == std::string::npos) ? headers.substr(st) : headers.substr(st, en - st);
     return trimStr(v);
 }
 static int statusText(int st, const char** out)
@@ -1376,6 +1383,27 @@ static std::string statusPageHtml()
 }
 
 static std::string urlDecode(const std::string& s);
+
+// Origin 必须精确匹配本机 host（拒绝 localhost.evil.com / <ip>.evil.com 这类前缀绕过）
+static bool originAllowed(const std::string& origin, const std::string& io)
+{
+    std::string lo = lowerStr(origin);
+    size_t p = lo.find("://");
+    if (p == std::string::npos) return false;
+    std::string scheme = lo.substr(0, p);
+    if (scheme != "http" && scheme != "https") return false;
+    std::string rest = lo.substr(p + 3);
+    size_t slash = rest.find('/');
+    if (slash != std::string::npos) rest = rest.substr(0, slash);
+    if (rest.empty() || rest.find('@') != std::string::npos) return false;
+    std::string host = rest;
+    size_t colon = host.find(':');
+    if (colon != std::string::npos) host = host.substr(0, colon);
+    while (!host.empty() && host[host.size() - 1] == '.') host.erase(host.size() - 1);
+    std::string ip = lowerStr(io);
+    return host == "localhost" || host == "127.0.0.1" || (!ip.empty() && host == ip);
+}
+
 std::string mcpHttpHandle(const std::string& method, const std::string& target, const std::string& headers,
                           const std::string& body, int* status, std::string* contentType, std::string* extraHeaders)
 {
@@ -1393,9 +1421,7 @@ std::string mcpHttpHandle(const std::string& method, const std::string& target, 
     std::string origin = headerVal(headers, "origin");
     if (!origin.empty()) {
         std::string io = detectIp();
-        bool okO = startsWith(origin, "http://localhost") || startsWith(origin, "http://127.0.0.1") ||
-                   startsWith(origin, "http://" + io) || startsWith(origin, "https://" + io);
-        if (!okO) {
+        if (!originAllowed(origin, io)) {
             if (status) *status = 403;
             return "{\"error\":\"forbidden origin\"}";
         }
@@ -1539,8 +1565,9 @@ static void handleClient(int cfd)
     size_t hdrEnd = std::string::npos;
     while ((hdrEnd = buf.find("\r\n\r\n")) == std::string::npos) {
         if (buf.size() > MAX_HDR) {
-            const char* st = "OK"; statusText(413, &st);
-            sendAll(cfd, "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: 35\r\nConnection: close\r\n\r\n{\"error\":\"headers too large\"}");
+            const std::string eb = "{\"error\":\"headers too large\"}";
+            sendAll(cfd, "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: " +
+                    std::to_string(eb.size()) + "\r\nConnection: close\r\n\r\n" + eb);
             return;
         }
         ssize_t n = recvTimeout(cfd, tmp, sizeof(tmp), 4000);
@@ -1568,7 +1595,9 @@ static void handleClient(int cfd)
     long long contentLen = cl.empty() ? 0 : strtoll(cl.c_str(), nullptr, 10);
     if (contentLen < 0) contentLen = 0;
     if ((size_t)contentLen > MAX_BODY) {
-        sendAll(cfd, "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: 38\r\nConnection: close\r\n\r\n{\"error\":\"request body exceeds 512 KB\"}");
+        const std::string eb = "{\"error\":\"request body exceeds 512 KB\"}";
+        sendAll(cfd, "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(eb.size()) + "\r\nConnection: close\r\n\r\n" + eb);
         return;
     }
     while (body.size() < (size_t)contentLen) {

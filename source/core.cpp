@@ -79,3 +79,16 @@ std::string coreFmtSize(unsigned long long b)
     else snprintf(t, sizeof(t), "%.1f MB", (double)b / 1048576.0);
     return std::string(t);
 }
+
+bool coreSafeAssetName(const std::string& name)
+{
+    if (name.empty() || name.size() > 255) return false;
+    if (name == "." || name == "..") return false;
+    if (name.find("..") != std::string::npos) return false;
+    for (size_t i = 0; i < name.size(); i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 0x20 || c == 0x7f) return false;
+        if (c == '/' || c == '\\' || c == ':') return false;
+    }
+    return true;
+}

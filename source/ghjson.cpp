@@ -245,6 +245,11 @@ bool ghParseRelease(const std::string& js, ReleaseInfo* out)
         out->err = "invalid json";
         return false;
     }
+    ps.ws();
+    if (ps.p != js.size()) {   // 拒绝 JSON 后的尾随垃圾
+        out->err = "invalid json";
+        return false;
+    }
 
     std::string message = getStr(root.find("message"));
     if (!message.empty() && !root.find("tag_name")) {
