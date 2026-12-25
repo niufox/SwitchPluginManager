@@ -51,7 +51,7 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -Isource tools/core_test.cpp source/core.cpp source/preset.cpp source/strings.cpp -o /tmp/core_test
           /tmp/core_test
 
-      - name: Host regression suite (P0 hardening: net/core/compat/host/unzip/mcp)
+      - name: Host regression suite (P0 hardening - net/core/compat/host/unzip/mcp)
         run: |
           command -v g++ >/dev/null 2>&1 || dkp-pacman -S --noconfirm --needed gcc
           bash tools/run_host_tests.sh
