@@ -8,7 +8,7 @@ DbEntry kDb[] = {
     // kind, essential, icon, color, asset_hint
     // 图标底色统一走 NEXUS 蓝系低饱和明度阶，不再使用彩虹高饱和色
     { "420000000000000B", "sys-patch", "Impeeza/sys-patch",
-      "1.6.3.0", "2026-10-19", "https://github.com/Impeeza/sys-patch/releases",
+      "1.6.3.1", "2026-12-25", "https://github.com/Impeeza/sys-patch/releases",
       { "运行时签名补丁，让未签名自制程序能被系统加载。破解机必装。",
         "Runtime signature patches so unsigned homebrew can load. Required on CFW.",
         "Патчи подписи во время работы — без них homebrew не запускается." },
@@ -57,7 +57,7 @@ DbEntry kDb[] = {
       KIND_OVL, 0, "RX", RGB24(30, 70, 126), "reversenx" },
 
     { "420000000000000E", "sys-ftpd", "cathery/sys-ftpd",
-      "3.1.0", "2024-11-17", "https://github.com/cathery/sys-ftpd/releases",
+      "1.0.5", "2024-11-06", "https://github.com/cathery/sys-ftpd/releases",
       { "后台 FTP 服务，开机自动启动，电脑可直接传文件，不用拔卡。",
         "Background FTP server, auto-starts, transfer files without removing the SD.",
         "Фоновый FTP-сервер: передача файлов без извлечения карты." },
@@ -71,21 +71,21 @@ DbEntry kDb[] = {
       KIND_TOOL, 0, "ftp", RGB24(26, 64, 132), "ftpd" },
 
     { "DBI.nro", "DBI", "rashevskyv/dbi",
-      "800", "2026-11-20", "https://github.com/rashevskyv/dbi/releases",
+      "912ru", "2026-09-18", "https://github.com/rashevskyv/dbi/releases",
       { "装 NSP/XCI、MTP 连电脑、清理重复文件，装机必备工具。",
         "Install NSP/XCI, MTP to PC, dedupe files. Essential installer tool.",
         "Установка NSP/XCI, MTP к ПК, очистка дублей." },
       KIND_TOOL, 1, "DB", RGB24(18, 46, 96), "dbi" },
 
     { "JKSV.nro", "JKSV", "J-D-K/JKSV",
-      "2026-12-19", "2026-12-19", "https://github.com/J-D-K/JKSV/releases",
+      "12/02/2025", "2025-12-02", "https://github.com/J-D-K/JKSV/releases",
       { "存档备份与还原，支持批量导出到 SD 卡。",
         "Save backup and restore, batch export to SD.",
         "Резервные копии сохранений и восстановление." },
       KIND_TOOL, 0, "JK", RGB24(34, 74, 134), "jksv" },
 
-    { "ovlSysmodules.ovl", "ovlSysmodules", "Impeeza/ovlSysmodules",
-      "2.0", "2025-09-01", "https://github.com/Impeeza/ovlSysmodules/releases",
+    { "ovlSysmodules.ovl", "ovlSysmodules", "Dimasick-git/ovlSysmodules",
+      "1.5.6", "2026-12-24", "https://github.com/Dimasick-git/ovlSysmodules/releases",
       { "在覆盖菜单里直接开关系统模块（sys-clk、MissionControl 等）。",
         "Toggle system modules from the overlay.",
         "Включение системных модулей из оверлея." },
@@ -143,7 +143,7 @@ DbEntry kDb[] = {
       KIND_TOOL, 0, "ML", RGB24(20, 48, 110), "moonlight-switch" },
 
     { "sphaira.nro", "Sphaira", "NaGaa95/sphaira",
-      "1.1.4", "2026-12-16", "https://github.com/NaGaa95/sphaira/releases",
+      "1.1.6", "2026-12-24", "https://github.com/NaGaa95/sphaira/releases",
       { "现代自制菜单：装包、文件管理、FTP/MTP、商店与媒体播放，可替代 hbmenu。",
         "Modern homebrew menu: installs, file manager, FTP/MTP, stores and media player.",
         "Современное меню homebrew: установка, файлы, FTP/MTP, магазины и медиа." },

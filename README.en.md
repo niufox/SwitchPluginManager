@@ -9,7 +9,7 @@
 A Nintendo Switch homebrew plugin manager written in pure libnx C++: manage installed plugins / overlays / tools and sysmodules, check and install recommended plugins online, reboot into hekate, and run CFW diagnostics with one-key fixes and fix.txt export, plus a built-in LAN MCP server that lets AI clients read and write the SD card.
 
 - Releases / updates: <https://github.com/niufox/SwitchPluginManager/releases>
-- Current version: **v3.6.1** (MIT License)
+- Current version: **v3.6.2** (MIT License)
 
 ![Installed](docs/screenshots/en/01-installed.png)
 ![Job dialog](docs/screenshots/en/05-job-dialog.png)
@@ -114,7 +114,7 @@ Diagnostics now has 12 items (including new “Boot prep” and “Plugin firmwa
 - `X check updates` checks installed plugins and also the latest GitHub Releases version of this app itself; when a newer version exists, About and the toast show `New PluginManager release vX.Y.Z: <url>`.
 
 ### 6. Plugin × firmware compatibility table
-Built-in data for 28 plugins (`source/compat.cpp`). At runtime the app reads the firmware version (e.g. `23.6.1`) and classifies each plugin as **fit / note / unsupported / unverified**.
+Built-in data for 28 plugins (`source/compat.cpp`). At runtime the app reads the firmware version (e.g. `23.6.2`) and classifies each plugin as **fit / note / unsupported / unverified**.
 - Recommend and Installed rows show a compatibility badge (fit = accent blue, note = `#F4B57E`, unsupported = `#D31636`, unverified = grey). Recommend sinks unsupported entries to the bottom and dims them; Installed turns incompatible names red.
 - Detail shows `Supported firmware: declared range | current`, caveats and the source link with check date.
 - Install gate: pressing A on a non-“fit” plugin opens a confirm dialog with **Cancel selected by default**; explicitly unsupported plugins require manually choosing “Download anyway” as a second confirmation.

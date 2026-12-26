@@ -52,7 +52,7 @@ static std::string g_lastError;
 static unsigned long long g_requests = 0;
 static std::vector<McpLogEntry> g_logs;
 static std::string g_diagText, g_fixText;
-static std::string g_sessionId = "spm-3.6.1-session";
+static std::string g_sessionId = "spm-3.6.2-session";
 
 #ifdef __SWITCH__
 static Thread g_srvThread;
@@ -64,7 +64,7 @@ static std::thread g_srvThread;
 static bool g_srvThreadCreated = false;
 #endif
 
-#define MCP_VERSION "3.6.1"
+#define MCP_VERSION "3.6.2"
 
 static std::string lowerStr(std::string s)
 {

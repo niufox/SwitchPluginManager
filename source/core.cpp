@@ -4,8 +4,45 @@
 #include <cstring>
 #include <algorithm>
 
+// 日期型版本号（JKSV 的 "12/02/2025"、库内兜底的 "2026-12-19"）按数字段比会得出完全错误的结论：
+// 12/02/2025 会被读成 12，2026-12-19 会读成 2026，于是"明天"比"明年"大。这里先归一化成 YYYYMMDD。
+static bool coreDateKey(const std::string& s, long long* key)
+{
+    int seg[3] = { 0, 0, 0 };
+    int n = 0;
+    size_t i = 0;
+    bool anyDigit = false;
+    while (i < s.size()) {
+        if (s[i] >= '0' && s[i] <= '9') {
+            int v = 0;
+            size_t st = i;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') { v = v * 10 + (s[i] - '0'); i++; }
+            if (n >= 3) return false;                 // 超过三段不是日期
+            if (i - st > 4) return false;             // 单段过长，不是日期
+            seg[n++] = v;
+            anyDigit = true;
+            continue;
+        }
+        if (s[i] == '/' || s[i] == '-' || s[i] == '.') { i++; continue; }
+        return false;                                 // 混入字母（如 1.5.5-sys-quick）不算日期
+    }
+    if (!anyDigit || n != 3) return false;
+    int y = 0, m = 0, d = 0;
+    if (seg[0] > 31) { y = seg[0]; m = seg[1]; d = seg[2]; }          // Y-M-D
+    else if (seg[2] > 31) { m = seg[0]; d = seg[1]; y = seg[2]; }     // M/D/Y
+    else return false;                                               // 1.0.5 这类照旧走数字段比较
+    if (y < 1990 || y > 2200 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+    if (key) *key = (long long)y * 10000 + m * 100 + d;
+    return true;
+}
+
 int coreVerCmp(const std::string& a, const std::string& b)
 {
+    long long ka = 0, kb = 0;
+    if (coreDateKey(a, &ka) && coreDateKey(b, &kb)) {
+        if (ka == kb) return 0;
+        return ka < kb ? -1 : 1;
+    }
     const char* pa = a.c_str();
     const char* pb = b.c_str();
     for (int seg = 0; seg < 4; seg++) {

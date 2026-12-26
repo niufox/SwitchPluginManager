@@ -29,6 +29,21 @@ static int posOf(const std::vector<int>& v, int x)
     return -1;
 }
 
+static void test_date_versions()
+{
+    // 日期型版本号（JKSV 的 12/02/2025、旧库内兜底的 2026-12-19）按数字段比会得出相反结论
+    CHECK(coreVerCmp("12/02/2025", "11/16/2025") > 0, "date M/D/Y newer");
+    CHECK(coreVerCmp("12/02/2025", "2025-11-16") > 0, "date mixed format");
+    CHECK(coreVerCmp("2026-12-19", "12/02/2025") > 0, "date Y-M-D newer");
+    CHECK(coreVerCmp("12/02/2025", "12/02/2025") == 0, "date equal");
+    CHECK(coreVerCmp("09/13/2025", "12/02/2025") < 0, "date older");
+    CHECK(coreVerCmp("1.0.5", "1.0.4") > 0, "semver still works");
+    CHECK(coreVerCmp("1.5.5-sys-quick", "1.5.4-deko3d") > 0, "suffix tag not date");
+    CHECK(coreVerCmp("912ru", "800") > 0, "dbi style");
+    CHECK(coreVerCmp("4.01", "3.99") > 0, "nxshell style");
+    CHECK(coreVerCmp("12/02/2025", "3") > 0, "date vs single number");
+}
+
 int main()
 {
     // ---- coreVerCmp
@@ -302,6 +317,8 @@ int main()
         r = coreRebootPrecondition(true, true);
         CHECK(!r.ok, "reboot blocked when active + thread");
     }
+
+    test_date_versions();
 
     printf("core_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
