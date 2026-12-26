@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-#define PM_VERSION "3.7.0"
+#define PM_VERSION "3.7.1"
 
 enum { LNG_ZH = 0, LNG_EN = 1, LNG_RU = 2, LNG_COUNT = 3 };
 
@@ -127,6 +127,9 @@ enum {
     S_TS_ERR_BADTIME, S_TS_ERR_WRITE, S_TS_ERR_READBACK, S_TS_ERR_PERM, S_TS_ERR_BUSY,
     S_TS_SRC_NTP, S_TS_SRC_HTTPS, S_TS_LOCAL_INVALID, S_TS_NOTE, S_TS_AUTO,
     S_TS_RESULT_SYNCED, S_TS_RESULT_CALIBRATED, S_TS_RESULT_NOCHANGE,
+
+    // 3.7.1 新增：启动自检更新的确认弹框
+    S_SU_NOTE, S_SU_GO,
     S_COUNT
 };
 

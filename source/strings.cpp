@@ -705,10 +705,14 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
     /* S_TS_RESULT_SYNCED */ { "时间准确，无需改动", "Clock accurate, nothing changed", "Время точное, изменений нет" },
     /* S_TS_RESULT_CALIBRATED */ { "系统时间已校准并复核", "Console clock calibrated and verified", "Часы скорректированы и проверены" },
     /* S_TS_RESULT_NOCHANGE */ { "偏差很小，未写入系统时间", "Offset is tiny; clock left unchanged", "Расхождение мало, часы не менялись" },
+    /* S_SU_NOTE */ { "下载后校验 SHA-256，再覆盖 switch/PluginManager.nro；失败自动回滚原文件。更新完成后请退出并重新打开。",
+                     "The new nro is verified by SHA-256 before replacing switch/PluginManager.nro; the old file is restored if anything fails. Exit and reopen after updating.",
+                     "Новый nro проверяется по SHA-256 и затем заменяет switch/PluginManager.nro; при сбое старый файл восстанавливается. После обновления закройте и откройте приложение." },
+    /* S_SU_GO */   { "立即更新", "Update now", "Обновить" },
 
 };
 
 
-static_assert((int)S_COUNT == 285, "SZ enum count changed: update strings.cpp");
+static_assert((int)S_COUNT == 287, "SZ enum count changed: update strings.cpp");
 static_assert(sizeof(SZ) / sizeof(SZ[0]) == (size_t)S_COUNT, "SZ rows != S_COUNT");
 static_assert(sizeof(kDb) / sizeof(kDb[0]) == 28, "kDb count changed");

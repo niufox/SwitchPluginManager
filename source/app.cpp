@@ -103,6 +103,7 @@ enum {
     HOT_WAITPOOL, HOT_WAIT_CLOSE, HOT_WAIT_DEL, HOT_WAIT_ROW,
     HOT_REC_FILTER, HOT_REC_SEARCH, HOT_REC_CLEAR,
     HOT_PRESET_ROW, HOT_PRESET_CLOSE, HOT_FWCHK_OK,
+    HOT_SU_GO, HOT_SU_LATER,
 };
 struct Hot { int x, y, w, h, act, arg; };
 static std::vector<Hot> g_hots;
@@ -116,6 +117,11 @@ static int  g_panelX = 0, g_panelY = 0, g_panelW = 0, g_panelH = 0;
 static bool g_confirmReboot = false;
 static int  g_confirmSel = 0;       // 0 = 取消（默认安全），1 = 重启
 static bool g_umsDialog = false;     // fix.txt 导出后的 U 盘模式引导
+// 3.7.1：启动自检到新版本后的确认弹框
+static bool g_selfUpdDialog = false;
+static int  g_selfUpdSel = 1;                  // 0 = 稍后，1 = 立即更新（默认）
+static std::string g_selfUpdPromptedVer;       // 本次运行已弹过框的版本
+static std::string g_selfUpdSnoozedVer;        // 用户选了「稍后」的版本
 static bool g_compatConfirm = false; // 插件不适配当前固件时的二次确认
 static int  g_compatSel = 0;         // 0 = 取消（默认安全），1 = 仍要下载
 static int  g_compatDi = -1;
@@ -1741,6 +1747,8 @@ static void updThreadEntry(void*)
     g_updDoneFlag.store(true, std::memory_order_release);
 }
 
+static void maybePromptSelfUpdate(bool force);   // 3.7.1 定义在下方（自检块）
+
 static void mergeUpdResults()
 {
     for (std::map<std::string, LiveVer>::iterator it = g_updRes.begin(); it != g_updRes.end(); ++it)
@@ -1752,13 +1760,7 @@ static void mergeUpdResults()
     recomputeVerdicts();
     saveVerCache();
     g_lastUpdAt = epochNow();
-    static std::string notifiedVer;
-    if (!g_appUpdateVer.empty() && notifiedVer != g_appUpdateVer) {
-        notifiedVer = g_appUpdateVer;
-        toast(std::string(L(S_SELFUPD_AVAIL)) + " v" + g_appUpdateVer + "  ·  " + L(S_SELFUPD_ACT));
-    } else if (g_updRateLimited.load()) {
-        toast(L(S_RATE_LIMIT));
-    }
+    maybePromptSelfUpdate(false);
 }
 
 // 主线程每帧调用：后台刷新完成后合并结果
@@ -1774,6 +1776,106 @@ static void pollUpdates()
     g_updAppOk = false;
     if (!stopped) { mergeUpdResults(); appendLedgerFromLive(); enqueueShaMissing(); }
     else g_updRes.clear();
+}
+
+// ------------------------------------------------------------------ 3.7.1：启动自检自身更新
+// 进入应用后先单独查一次本体的 release（只发 1 个请求），命中新版本就弹确认框；
+// 查完再跑全量插件刷新，两个线程都碰 net 模块，必须串行。
+static Thread g_selfChkThread;
+static bool   g_selfChkThreadValid = false;
+static std::atomic<bool> g_selfChkRunning(false);
+static std::atomic<bool> g_selfChkDone(false);
+static std::atomic<bool> g_selfChkOk(false);
+static bool   g_needFullRefresh = false;
+static LiveVer g_selfChkApp;
+
+static void maybePromptSelfUpdate(bool force)
+{
+    if (g_appUpdateVer.empty()) return;
+    if (!force && g_appUpdateVer == g_selfUpdSnoozedVer) return;
+    if (g_appUpdateVer == g_selfUpdPromptedVer) return;
+    if (g_jobThreadRunning.load() || jobIsActive()) return;   // 正在下载时别插队
+    g_selfUpdPromptedVer = g_appUpdateVer;
+    g_selfUpdSel = 1;
+    g_selfUpdDialog = true;
+    // 弹框独占输入：收起其它面板，避免按键被别处吃掉
+    g_detailKind = 0;
+    g_confirmReboot = false;
+    g_umsDialog = false;
+    g_waitDialog = false;
+    g_compatConfirm = false;
+    g_presetDialog = false;
+    g_fwDialog = false;
+    g_jobDialog = false;
+}
+
+static void selfChkEntry(void*)
+{
+    if (!netInit()) { g_selfChkDone.store(true, std::memory_order_release); return; }
+    netResetRateLimit();
+    LiveVer lv;
+    if (fetchLatestCached("niufox/SwitchPluginManager", nullptr, &lv, true)) {
+        g_selfChkApp = lv;
+        g_selfChkOk.store(true, std::memory_order_release);
+    }
+    g_selfChkDone.store(true, std::memory_order_release);
+}
+
+static bool startSelfCheck()
+{
+    if (g_selfChkRunning.load()) return true;
+    if (!netInit()) return false;
+    g_selfChkOk.store(false, std::memory_order_release);
+    g_selfChkDone.store(false, std::memory_order_release);
+    Result rc = threadCreate(&g_selfChkThread, selfChkEntry, nullptr, nullptr, 0x40000, 0x30, -2);
+    if (R_FAILED(rc)) return false;
+    rc = threadStart(&g_selfChkThread);
+    if (R_FAILED(rc)) { threadClose(&g_selfChkThread); return false; }
+    g_selfChkThreadValid = true;
+    g_selfChkRunning.store(true, std::memory_order_release);
+    return true;
+}
+
+// 任何网络任务开始前调用：回收自检线程，避免两处同时用 net 模块
+static void stopSelfCheckAndJoin()
+{
+    if (!g_selfChkRunning.load()) return;
+    if (g_selfChkThreadValid) {
+        threadWaitForExit(&g_selfChkThread);
+        threadClose(&g_selfChkThread);
+        g_selfChkThreadValid = false;
+    }
+    g_selfChkRunning.store(false, std::memory_order_release);
+    g_selfChkDone.store(false, std::memory_order_release);
+    g_selfChkOk.store(false, std::memory_order_release);
+    g_needFullRefresh = false;
+}
+
+// 主线程每帧调用：自身检查完成后合并 + 弹框，随后补上全量刷新
+static void pollSelfCheck()
+{
+    if (!g_selfChkRunning.load()) return;
+    if (!g_selfChkDone.load()) return;
+    if (g_selfChkThreadValid) {
+        threadWaitForExit(&g_selfChkThread);
+        threadClose(&g_selfChkThread);
+        g_selfChkThreadValid = false;
+    }
+    g_selfChkRunning.store(false, std::memory_order_release);
+    bool ok = g_selfChkOk.load();
+    g_selfChkOk.store(false, std::memory_order_release);
+    g_selfChkDone.store(false, std::memory_order_release);
+    if (ok) {
+        g_appLive = g_selfChkApp;
+        g_appLiveOk = true;
+        applyAppUpdate();
+        saveVerCache();
+        maybePromptSelfUpdate(false);
+    }
+    if (g_needFullRefresh) {
+        g_needFullRefresh = false;
+        startUpdThread();
+    }
 }
 
 static bool startUpdThread()
@@ -1800,6 +1902,7 @@ static bool startUpdThread()
 // 启动下载/修复/自更新或手动检查前调用：停掉后台刷新线程，避免与任务线程并发使用网络模块
 static void stopUpdThreadAndJoin()
 {
+    stopSelfCheckAndJoin();
     if (!g_updRunning.load()) return;
     g_updStop.store(true, std::memory_order_release);
     if (g_updThreadValid) { threadWaitForExit(&g_updThread); threadClose(&g_updThread); g_updThreadValid = false; }
@@ -1874,8 +1977,9 @@ static void checkUpdates()
     }
     std::string msg = b;
     if (!g_appUpdateVer.empty())
-        msg += std::string("  ·  ") + L(S_SELFUPD_AVAIL) + " v" + g_appUpdateVer + "  ·  " + L(S_SELFUPD_ACT);
+        msg += std::string("  ·  ") + L(S_SELFUPD_AVAIL) + " v" + g_appUpdateVer;
     toast(msg);
+    maybePromptSelfUpdate(false);   // 手动检查也走同一个弹框
 }
 
 // ------------------------------------------------------------------ 在线下载安装
@@ -2977,6 +3081,7 @@ static void startSelfUpdate()
     g_confirmReboot = false;
     g_umsDialog = false;
     g_compatConfirm = false;
+    g_selfUpdDialog = false;
     g_job.phase.store(BG_DOWNLOAD, std::memory_order_release);
 
     Result rc = threadCreate(&g_jobThread, jobEntry, nullptr, nullptr, 0x40000, 0x30, -2);
@@ -5233,6 +5338,58 @@ static void drawUmsDialog()
     addHot(bxB, by, bwB, bh, HOT_UMS_NO, 0);
 }
 
+// ------------------------------------------------------------------ 启动自检更新弹框（3.7.1）
+static void drawSelfUpdDialog()
+{
+    if (!g_selfUpdDialog) return;
+    blendRect(0, 0, SCR_W, SCR_H, C_BLACK, 205);
+    int pw = 900, ph = 420;
+    int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2;
+    drawPanelBg(x, y, pw, ph, C_ACCENT);
+
+    drawT(x + 36, y + 24, L(S_SELFUPD_AVAIL), C_HEAD, true);
+    drawT(x + 36 + textW(L(S_SELFUPD_AVAIL)) + 16, y + 24, ("v" + g_appUpdateVer).c_str(), C_ACCENT, true);
+
+    // 当前 → 最新
+    std::string line = std::string("v") + PM_VERSION + "   →   v" + g_appUpdateVer;
+    drawT(x + 36, y + 84, line.c_str(), C_TEXT);
+
+    // 包大小 + 发布日期
+
+    // 包大小 + 发布日期
+    char b[160];
+    if (g_appUpdateAssetSize > 0)
+        snprintf(b, sizeof(b), "%s  ·  %s", coreFmtSize((unsigned long long)g_appUpdateAssetSize).c_str(),
+                 g_appLive.date.empty() ? "" : g_appLive.date.c_str());
+    else
+        snprintf(b, sizeof(b), "%s", g_appLive.date.empty() ? "" : g_appLive.date.c_str());
+    if (b[0]) drawT(x + 36, y + 132, b, C_TEXT);
+
+    // 更新说明（自动折行）
+    drawWrapped(x + 36, y + 176, pw - 72, L(S_SU_NOTE), C_TEXT);
+
+    int by = y + ph - 92, bh = 60;
+    int bw = 300, gap = 28;
+    int bxA = x + pw - 36 - bw;            // 右：立即更新（默认选中）
+    int bxB = bxA - gap - bw;              // 左：稍后
+    bool selGo = (g_selfUpdSel == 1);
+
+    roundRect(bxB, by, bw, bh, 16, selGo ? C_PANEL : C_PANEL2);
+    roundRectOutline(bxB, by, bw, bh, 16, selGo ? C_LINE : C_ACCENT, selGo ? 1 : 2);
+    int kBw = textW("B") + 18;
+    roundRect(bxB + 14, by + 12, kBw, 36, 10, C_PANEL3);
+    drawT(bxB + 14 + 9, by + 16, "B", C_ACCENT, true);
+    drawT(bxB + 14 + kBw + 14, by + 17, L(S_DL_LATER), selGo ? C_TEXT : C_HEAD, !selGo);
+    addHot(bxB, by, bw, bh, HOT_SU_LATER, 0);
+
+    roundRect(bxA, by, bw, bh, 16, selGo ? C_ACCENT : C_PANEL);
+    roundRectOutline(bxA, by, bw, bh, 16, selGo ? C_ACCENT : C_LINE, selGo ? 2 : 1);
+    roundRect(bxA + 14, by + 12, kBw, 36, 10, selGo ? C_ACCENT_D : C_PANEL3);
+    drawT(bxA + 14 + 9, by + 16, "A", C_HEAD, true);
+    drawFit(bxA + 14 + kBw + 14, by + 17, bw - kBw - 42, L(S_SU_GO), C_HEAD, selGo);
+    addHot(bxA, by, bw, bh, HOT_SU_GO, 0);
+}
+
 // ------------------------------------------------------------------ 固件不适配安装前确认框（默认取消）
 static void drawCompatConfirm()
 {
@@ -5307,6 +5464,7 @@ static void renderFrame()
     if (g_waitDialog) drawWaitDialog();
     if (g_presetDialog) drawPresetDialog();
     if (g_fwDialog) drawFwCheckDialog();
+    if (g_selfUpdDialog) drawSelfUpdDialog();
     drawFooter();
     drawToast();
 }
@@ -5737,6 +5895,14 @@ static void handleHot(const Hot& h)
     case HOT_ROW_INST: openInstDetail(h.arg); break;
     case HOT_ROW_REC: openRecDetail(h.arg); break;
     case HOT_ROW_DIAG: openDiagDetail(h.arg); break;
+    case HOT_SU_GO:
+        g_selfUpdDialog = false;
+        startSelfUpdate();
+        break;
+    case HOT_SU_LATER:
+        g_selfUpdSnoozedVer = g_appUpdateVer;
+        g_selfUpdDialog = false;
+        break;
     case HOT_BOOT_REBOOT:
         g_confirmSel = 0;
         g_confirmReboot = true;
@@ -5951,7 +6117,9 @@ int main(int argc, char** argv)
     tidyEmptyDirs();         // 顺手清掉上次运行留下的空目录
     pruneStorage();          // 3.5：回收站 + 备份 超过 backup_cap_mb（默认 1 GB）自动清理最旧条目
     fwCheckupOnStartup();    // 3.5：固件号相对上次运行有变化 → 弹出适配体检报告
-    startUpdThread();
+    // 3.7.1：先单独查一次本体（1 个请求，1~2 秒出结果 → 有新版立刻弹框），查完再跑全量刷新
+    g_needFullRefresh = true;
+    if (!startSelfCheck()) { g_needFullRefresh = false; startUpdThread(); }
 
     int holdDir = 0;
     int holdCnt = 0;
@@ -5962,6 +6130,7 @@ int main(int argc, char** argv)
         u64 held = padGetButtons(&pad);
 
         pollJob();
+        pollSelfCheck();   // 3.7.1：启动自检自身更新
         pollUpdates();
         pollShaQueue();
         {
@@ -5971,7 +6140,7 @@ int main(int argc, char** argv)
         // 空闲时自动刷新在线版本：启动已触发一次，之后缓存超过 6 小时自动再刷（3.5：配合 ETag 304，保护 API 配额）；
         // 失败 5 分钟退避，撞限流则 1 小时 / 15 分钟退避。判定逻辑在 core.cpp，与宿主单测共用一份实现
         {
-            bool idleOk = !g_updRunning.load() && !jobIsActive() &&
+            bool idleOk = !g_updRunning.load() && !g_selfChkRunning.load() && !jobIsActive() &&
                           (g_tab == TAB_INST || g_tab == TAB_REC) &&
                           g_detailKind == 0 && !g_waitDialog;
             if (coreShouldAutoRefresh(epochNow(), g_lastUpdAt, g_updAttemptAt, netRateLimited(), idleOk))
@@ -5994,7 +6163,23 @@ int main(int argc, char** argv)
 
         if (g_quit) break;
 
-        if (g_jobDialog) {
+        if (g_selfUpdDialog) {
+            if (dn & HidNpadButton_Plus) { g_quit = true; break; }
+            if (dn & (HidNpadButton_Left | HidNpadButton_Right | HidNpadButton_L | HidNpadButton_R))
+                g_selfUpdSel = 1 - g_selfUpdSel;
+            if (dn & (HidNpadButton_Up | HidNpadButton_Down | HidNpadButton_StickLUp | HidNpadButton_StickLDown))
+                g_selfUpdSel = 1 - g_selfUpdSel;
+            if (dn & HidNpadButton_B) {                 // 稍后：本次运行不再打扰
+                g_selfUpdSnoozedVer = g_appUpdateVer;
+                g_selfUpdDialog = false;
+            }
+            if (dn & HidNpadButton_A) {
+                bool go = (g_selfUpdSel == 1);
+                g_selfUpdDialog = false;
+                if (go) startSelfUpdate();
+                else g_selfUpdSnoozedVer = g_appUpdateVer;
+            }
+        } else if (g_jobDialog) {
             if (dn & HidNpadButton_Plus) { g_quit = true; break; }
             if (dn & HidNpadButton_A) {
                 g_job.decide.store(1, std::memory_order_release);
