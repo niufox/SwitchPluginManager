@@ -709,10 +709,18 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
                      "The new nro is verified by SHA-256 before replacing switch/PluginManager.nro; the old file is restored if anything fails. Exit and reopen after updating.",
                      "Новый nro проверяется по SHA-256 и затем заменяет switch/PluginManager.nro; при сбое старый файл восстанавливается. После обновления закройте и откройте приложение." },
     /* S_SU_GO */   { "立即更新", "Update now", "Обновить" },
-
+    /* S_D_EMPTYDIR */ { "空文件夹", "Empty folders", "Пустые папки" },
+    /* S_A_EMPTYDIR */ { "SD 卡根目录一级与 switch/ 下的空目录（深度≤3）会让相册和文件浏览里出现一堆空壳。清理只对空目录调用 rmdir：非空目录、符号链接、点开头的隐藏目录（.overlays/.packages）以及 atmosphere/Nintendo/bootloader 等结构目录一律跳过。",
+                         "Empty folders at the SD root (first level) and under switch/ (depth ≤ 3) clutter the album and file browsers. Cleanup only calls rmdir on empty dirs: non-empty dirs, symlinks, dot-folders (.overlays/.packages) and structural dirs such as atmosphere/Nintendo/bootloader are always skipped.",
+                         "Пустые папки в корне SD (первый уровень) и внутри switch/ (глубина ≤ 3) засоряют альбом и файловые менеджеры. Очистка вызывает rmdir только для пустых каталогов: непустые, симлинки, скрытые (.overlays/.packages) и структурные каталоги atmosphere/Nintendo/bootloader всегда пропускаются." },
+    /* S_FIX_EMPTYDIR */ { "清理空文件夹（根目录 + switch，深度≤3）", "Clean empty folders (root + switch, depth ≤ 3)", "Очистить пустые папки (корень + switch, глубина ≤ 3)" },
+    /* S_CE_TITLE */ { "清理空文件夹", "Clean empty folders", "Очистить пустые папки" },
+    /* S_CE_BODY */ { "只对空目录执行 rmdir：非空目录、隐藏目录（.overlays/.packages）与 atmosphere、Nintendo、bootloader 等结构目录都会被跳过。清单见上一页详情。",
+                      "Only empty dirs get rmdir: non-empty dirs, dot-folders (.overlays/.packages) and structural dirs (atmosphere, Nintendo, bootloader…) are skipped. The list is on the previous page.",
+                      "rmdir применяется только к пустым каталогам: непустые, скрытые (.overlays/.packages) и структурные (atmosphere, Nintendo, bootloader…) пропускаются. Список — на предыдущей странице." },
 };
 
 
-static_assert((int)S_COUNT == 287, "SZ enum count changed: update strings.cpp");
+static_assert((int)S_COUNT == 292, "SZ enum count changed: update strings.cpp");
 static_assert(sizeof(SZ) / sizeof(SZ[0]) == (size_t)S_COUNT, "SZ rows != S_COUNT");
 static_assert(sizeof(kDb) / sizeof(kDb[0]) == 28, "kDb count changed");

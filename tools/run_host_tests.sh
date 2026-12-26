@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 本地一键跑全部宿主端测试（不依赖 devkitPro；不编译 NRO）。
-# 覆盖：net(ghjson) / core / compat / verhash / host(font) / unzip(事务) / mcp(含 reboot 门禁)
+# 覆盖：net(ghjson) / core / compat / verhash / host(font) / emptydir(空目录) / unzip(事务) / mcp(含 reboot 门禁)
 # 用法：bash tools/run_host_tests.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -29,6 +29,10 @@ run "$OUT/verhash_test"
 
 run "$CXX" -std=c++17 -Wall -Wextra -Isource tools/host_test.cpp source/font.cpp source/font_data.cpp -o "$OUT/host_test"
 run "$OUT/host_test"
+
+# 3.7.2 空文件夹清理：白名单/层级判定 + 临时目录树扫描与 rmdir 行为
+run "$CXX" -std=c++17 -Wall -Wextra -Isource tools/emptydir_test.cpp source/emptydir.cpp -o "$OUT/emptydir_test"
+run "$OUT/emptydir_test"
 
 if printf '#include <zlib.h>\n' | "$CXX" -E - >/dev/null 2>&1; then
   run "$CXX" -std=c++17 -Wall -Wextra -Isource tools/unzip_test.cpp source/unzip.cpp -lz -o "$OUT/unzip_test"

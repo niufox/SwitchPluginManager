@@ -19,7 +19,7 @@
 static bool g_inited = false;
 static bool g_ok     = false;
 
-static const char* kUA = "PluginManager-Switch/3.7.1";
+static const char* kUA = "PluginManager-Switch/3.7.2";
 
 // 2026-12-20 本机 curl 实测可用的公开镜像（详见 README「国内网络说明」）：
 //   gh-proxy.com / gh-proxy.org / gh.ddlc.top / ghproxy.net

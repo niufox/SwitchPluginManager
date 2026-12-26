@@ -23,6 +23,7 @@
 
 #include "font.h"
 #include "strings.h"
+#include "emptydir.h"
 #include "net.h"
 #include "unzip.h"
 #include "compat.h"
@@ -115,6 +116,8 @@ static void addHot(int x, int y, int w, int h, int act, int arg = 0)
 
 static int  g_panelX = 0, g_panelY = 0, g_panelW = 0, g_panelH = 0;
 static bool g_confirmReboot = false;
+static bool g_confirmEmpty = false;   // 3.7.2：同一个确认框，语义切到「清理空文件夹」
+static int  g_emptyHits = 0;          // 本次扫描到的空文件夹数量（确认框展示用）
 static int  g_confirmSel = 0;       // 0 = 取消（默认安全），1 = 重启
 static bool g_umsDialog = false;     // fix.txt 导出后的 U 盘模式引导
 // 3.7.1：启动自检到新版本后的确认弹框
@@ -904,7 +907,8 @@ struct Item {
 
 // 诊断可一键修复的动作（程序能自动修的才给按钮）
 enum {
-    FIX_NONE = 0, FIX_HBL, FIX_FUSEE, FIX_PATCH, FIX_CLEAN, FIX_BOOT, FIX_CRASH
+    FIX_NONE = 0, FIX_HBL, FIX_FUSEE, FIX_PATCH, FIX_CLEAN, FIX_BOOT, FIX_CRASH,
+    FIX_EMPTYDIR   // 3.7.2：清理 SD 卡根目录 + switch 下的空文件夹
 };
 
 struct Diag {
@@ -2398,6 +2402,17 @@ static void runFixJob()
         g_job.phase.store(BG_FIX, std::memory_order_release);
         if (!preparePayloadFile(&err)) { jobFail(0, err.empty() ? std::string("prepare payload failed") : err); return; }
         detail = "reboot_payload.bin + bootwait=15";
+    } else if (act == FIX_EMPTYDIR) {
+        // 3.7.2：重新扫一遍再删（扫描到执行之间目录可能已变），只 rmdir 空目录
+        g_job.phase.store(BG_FIX, std::memory_order_release);
+        EdScanResult eds = edScan(R, 3);
+        std::vector<std::string> paths;
+        for (size_t i = 0; i < eds.dirs.size(); i++) paths.push_back(eds.dirs[i].path);
+        std::vector<std::string> failed;
+        int removedN = edRemove(paths, nullptr, &failed);
+        g_emptyHits = removedN;
+        detail = "removed " + std::to_string(removedN) + " empty dirs";
+        if (removedN == 0 && !paths.empty()) jobFail(0, "rmdir failed (dir no longer empty?)");
     } else if (act == FIX_CRASH) {
         g_job.phase.store(BG_FIX, std::memory_order_release);
         int moved = 0;
@@ -2978,6 +2993,7 @@ static void startFix(int act)
     else if (act == FIX_CLEAN) nm = "dl / cache";
     else if (act == FIX_BOOT) nm = "reboot_payload.bin";
     else if (act == FIX_CRASH) nm = "crash reports";
+    else if (act == FIX_EMPTYDIR) nm = "empty dirs";
 
     g_job.jobKind = JOB_FIX;
     g_job.fixAct = act;
@@ -3007,6 +3023,7 @@ static void startFix(int act)
 
     g_detailKind = 0;
     g_confirmReboot = false;
+    g_confirmEmpty = false;
     g_umsDialog = false;
     g_compatConfirm = false;
 
@@ -3356,6 +3373,31 @@ static void runDiag()
             }
         } else { d.level = 1; d.detail = "读取 SD 卡剩余空间失败"; }
         g_diag.push_back(d);
+    }
+
+    // 8.5 空文件夹（3.7.2）：SD 卡根目录一级 + switch 下，深度≤3，白名单保护
+    {
+        EdScanResult eds = edScan(ROOT, 3);
+        g_emptyHits = (int)eds.dirs.size();
+        if (!eds.dirs.empty()) {
+            Diag d; d.title = S_D_EMPTYDIR; d.advice = S_A_EMPTYDIR; d.fix = FIX_EMPTYDIR; d.level = 0;
+            d.detail = std::to_string((int)eds.dirs.size()) + " 个空文件夹   深度≤3   白名单跳过 " +
+                       std::to_string(eds.guarded) + " 个   访问 " + std::to_string(eds.scanned) + " 个目录";
+            std::string lst = (g_lang == LNG_EN) ? "Will be removed by A:\n"
+                            : (g_lang == LNG_RU) ? "Будет удалено по A:\n" : "按 A 将删除：\n";
+            std::string rootPfx = std::string(ROOT);
+            for (size_t i = 0; i < eds.dirs.size() && i < 6; i++) {
+                std::string rel = eds.dirs[i].path;
+                if (rel.compare(0, rootPfx.size(), rootPfx) == 0) rel = rel.substr(rootPfx.size());
+                lst += "  " + rel + "\n";
+            }
+            if (eds.dirs.size() > 6) lst += "  ...\n";
+            lst += (g_lang == LNG_EN) ? "Non-empty / hidden / structural dirs are never touched.\n"
+                 : (g_lang == LNG_RU) ? "Непустые, скрытые и структурные каталоги не затрагиваются.\n"
+                                      : "非空目录、隐藏目录与结构目录一律不碰。\n";
+            d.extra = lst;
+            g_diag.push_back(d);
+        }
     }
 
     // 9 DNS
@@ -5028,6 +5070,7 @@ static const char* fixHintText(int act)
     if (act == FIX_CLEAN) return L(S_FIX_CLEAN);
     if (act == FIX_BOOT) return L(S_FIX_BOOT);
     if (act == FIX_CRASH) return L(S_FIX_CRASH);
+    if (act == FIX_EMPTYDIR) return L(S_FIX_EMPTYDIR);
     return "";
 }
 
@@ -5100,13 +5143,20 @@ static void drawDetail()
 
 static void drawConfirm()
 {
+    bool ce = g_confirmEmpty;   // 3.7.2：复用同一个确认框，语义切到清理空文件夹
     blendRect(0, 0, SCR_W, SCR_H, C_BLACK, 200);
-    int pw = 780, ph = 300;
+    int pw = 780, ph = ce ? 340 : 300;
     int x = (SCR_W - pw) / 2, y = (SCR_H - ph) / 2;
-    drawPanelBg(x, y, pw, ph, C_ACCENT);
+    drawPanelBg(x, y, pw, ph, ce ? C_WARN : C_ACCENT);
 
-    drawT(x + 36, y + 28, L(S_RB_CONFIRM_TITLE), C_HEAD, true);
-    drawWrapped(x + 36, y + 88, pw - 72, L(S_RB_CONFIRM_BODY), C_TEXT);
+    drawT(x + 36, y + 28, L(ce ? S_CE_TITLE : S_RB_CONFIRM_TITLE), C_HEAD, true);
+    if (ce) {
+        std::string cnt = std::to_string(g_emptyHits) + "  ·  ";
+        drawT(x + 36, y + 76, cnt.c_str(), C_WARN);
+        drawWrapped(x + 36, y + 118, pw - 72, L(S_CE_BODY), C_TEXT);
+    } else {
+        drawWrapped(x + 36, y + 88, pw - 72, L(S_RB_CONFIRM_BODY), C_TEXT);
+    }
 
     int bw = 230, bh = 58, gap = 28;
     int bx1 = x + pw / 2 - gap / 2 - bw;
@@ -5955,8 +6005,14 @@ static void handleHot(const Hot& h)
         break;
     case HOT_DIAG_FIX:
         if (g_detailKind == 4 && g_detailIdx >= 0 && g_detailIdx < (int)g_diag.size() &&
-            g_diag[g_detailIdx].fix != FIX_NONE)
-            startFix(g_diag[g_detailIdx].fix);
+            g_diag[g_detailIdx].fix != FIX_NONE) {
+            int act = g_diag[g_detailIdx].fix;
+            if (act == FIX_EMPTYDIR) {          // 3.7.2：删目录前先二次确认，默认「取消」
+                g_confirmSel = 0;
+                g_confirmEmpty = true;
+                g_confirmReboot = true;
+            } else startFix(act);
+        }
         break;
     case HOT_EXPORT_FIX:
         exportFixTxt();
@@ -5984,9 +6040,14 @@ static void handleHot(const Hot& h)
         break;
     case HOT_CONFIRM_NO:
         g_confirmReboot = false;
+        g_confirmEmpty = false;
         break;
     case HOT_CONFIRM_YES:
-        doRebootConfirmed();
+        if (g_confirmEmpty) {
+            g_confirmEmpty = false;
+            g_confirmReboot = false;
+            startFix(FIX_EMPTYDIR);
+        } else doRebootConfirmed();
         break;
     case HOT_WAITPOOL:
         openWaitDialog();
@@ -6215,11 +6276,12 @@ int main(int argc, char** argv)
             }
         } else if (g_confirmReboot) {
             if (dn & HidNpadButton_Plus) { g_quit = true; break; }
-            if (dn & HidNpadButton_B) g_confirmReboot = false;
+            if (dn & HidNpadButton_B) { g_confirmReboot = false; g_confirmEmpty = false; }
             if (dn & (HidNpadButton_Left | HidNpadButton_Right | HidNpadButton_L | HidNpadButton_R))
                 g_confirmSel = 1 - g_confirmSel;
             if (dn & HidNpadButton_A) {
-                if (g_confirmSel == 0) g_confirmReboot = false;
+                if (g_confirmSel == 0) { g_confirmReboot = false; g_confirmEmpty = false; }
+                else if (g_confirmEmpty) { g_confirmEmpty = false; g_confirmReboot = false; startFix(FIX_EMPTYDIR); }
                 else doRebootConfirmed();
             }
         } else if (g_presetDialog) {

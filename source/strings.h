@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-#define PM_VERSION "3.7.1"
+#define PM_VERSION "3.7.2"
 
 enum { LNG_ZH = 0, LNG_EN = 1, LNG_RU = 2, LNG_COUNT = 3 };
 
@@ -130,6 +130,9 @@ enum {
 
     // 3.7.1 新增：启动自检更新的确认弹框
     S_SU_NOTE, S_SU_GO,
+
+    // 3.7.2 新增：空文件夹清理（SD 卡根目录 + switch 下）
+    S_D_EMPTYDIR, S_A_EMPTYDIR, S_FIX_EMPTYDIR, S_CE_TITLE, S_CE_BODY,
     S_COUNT
 };
 
