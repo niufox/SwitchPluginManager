@@ -32,6 +32,7 @@
 #include "preset.h"
 #include "timesync.h"
 #include "timesync_device.h"
+#include "verhash.h"
 
 #ifdef __SWITCH__
 #include <switch/applets/swkbd.h>
@@ -771,6 +772,8 @@ struct Item {
     int  db = -1;
     int  verdict = VER_UNKNOWN;
     std::string vLatest, rDate, rUrl;
+    std::string sha;            // 3.6.1：本地文件 SHA-256（按需计算，落 hashes.tsv）
+    bool hashHit = false;       // 版本是由哈希指纹确定的，不是靠插件自报版本号
 };
 
 // 诊断可一键修复的动作（程序能自动修的才给按钮）
@@ -964,6 +967,12 @@ static int dbFind(const std::string& key)
     return -1;
 }
 
+// 3.6.1 版本指纹：定义在 LiveVer 之后（要用 g_liveVer / g_ledger）
+static bool verByHash(Item& it);
+static void loadVerHashCache();
+static void enqueueShaMissing();
+static void pollShaQueue();
+
 static void computeVerdict(Item& it)
 {
     if (it.db < 0) { it.verdict = VER_UNKNOWN; return; }
@@ -971,6 +980,8 @@ static void computeVerdict(Item& it)
     if (it.vLatest.empty()) it.vLatest = e.latest ? e.latest : "";
     if (it.rDate.empty())   it.rDate = e.date ? e.date : "";
     if (it.rUrl.empty())    it.rUrl = e.url ? e.url : "";
+    // 有本地文件哈希时先走指纹判定：不依赖插件是否自报版本号
+    if (verByHash(it)) return;
     if (it.verLocal.empty() || it.vLatest.empty()) { it.verdict = VER_UNKNOWN; return; }
     it.verdict = (cmpVer(it.verLocal, it.vLatest) >= 0) ? VER_OK : VER_UPDATE;
 }
@@ -1248,6 +1259,155 @@ static void applyLiveToDb()
     }
 }
 
+// ------------------------------------------------------------------ 3.6.1 版本指纹（本地哈希 ⇄ 线上资产哈希）
+// 思路：Switch 插件大多不自报版本号（.ovl、普通 .nro 没有任何版本字段），所以「可升级/已最新」
+// 常年是未知。GitHub release 的 asset 自带 sha256 digest，本地文件算一遍就能确定它到底属于哪一版，
+// 完全不依赖插件自觉；台账 digests.tsv 逐次检查累积，历史版本也能反查。
+static std::vector<VhHashEntry>   g_hashCache;
+static std::vector<VhLedgerEntry> g_ledger;
+static std::vector<int>           g_shaQueue;      // 待算哈希的 g_inst 下标（主线程分帧，每帧一个）
+
+static std::string hashCachePath() { return std::string(ROOT) + "/switch/PluginManager/cache/hashes.tsv"; }
+static std::string ledgerPath()    { return std::string(ROOT) + "/switch/PluginManager/cache/digests.tsv"; }
+
+// 返回 true 表示已用指纹定性（调用方不必再比版本号）
+static bool verByHash(Item& it)
+{
+    if (it.db < 0 || it.sha.empty()) return false;
+    const DbEntry& e = kDb[it.db];
+    const LiveVer* lv = nullptr;
+    if (e.repo && e.repo[0]) {
+        std::map<std::string, LiveVer>::const_iterator f = g_liveVer.find(e.repo);
+        if (f != g_liveVer.end()) lv = &f->second;
+    }
+    // 本地文件就是线上最新资产：连版本号都不用解析，直接确认最新
+    if (lv && !lv->assetSha256.empty() && vhShaEqual(it.sha, lv->assetSha256)) {
+        if (!lv->tag.empty()) { it.verLocal = lv->tag; it.vLatest = lv->tag; }
+        it.verdict = VER_OK;
+        it.hashHit = true;
+        return true;
+    }
+    // 台账里命中某个历史版本
+    std::string tag;
+    if (vhLookupTag(g_ledger, e.repo ? std::string(e.repo) : std::string(), 0, it.sha, &tag)) {
+        it.verLocal = tag;
+        it.hashHit = true;
+        if (!it.vLatest.empty()) {
+            it.verdict = (cmpVer(it.verLocal, it.vLatest) >= 0) ? VER_OK : VER_UPDATE;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void loadVerHashCache()
+{
+    g_hashCache.clear();
+    g_ledger.clear();
+    vhParseHashCache(readFileSmall(hashCachePath(), 1u << 20), &g_hashCache);
+    vhParseLedger(readFileSmall(ledgerPath(), 1u << 20), &g_ledger);
+    // 台账是追加式，只保留最近 1200 条，避免无限增长
+    if (g_ledger.size() > 1200) g_ledger.erase(g_ledger.begin(), g_ledger.begin() + (long)(g_ledger.size() - 1200));
+}
+
+static bool shaQueued(int idx)
+{
+    for (size_t i = 0; i < g_shaQueue.size(); i++) if (g_shaQueue[i] == idx) return true;
+    return false;
+}
+
+static void enqueueShaFor(int idx)
+{
+    if (idx < 0 || idx >= (int)g_inst.size()) return;
+    if (!g_inst[idx].sha.empty() || g_inst[idx].path.empty()) return;
+    if (shaQueued(idx)) return;
+    g_shaQueue.push_back(idx);
+}
+
+// 只对「在插件库里、文件存在、且哈希未知」的项排期。命中缓存则当场定性，不做 IO。
+static void enqueueShaMissing()
+{
+    for (int i = 0; i < (int)g_inst.size(); i++) {
+        Item& it = g_inst[i];
+        if (!it.sha.empty() || it.db < 0 || it.path.empty()) continue;
+        // 线上没有 digest、台账里也没有这个仓库的指纹时，算了也没处比，直接跳过省 IO
+        const DbEntry& e = kDb[it.db];
+        bool haveFingerprint = false;
+        if (e.repo && e.repo[0]) {
+            std::map<std::string, LiveVer>::const_iterator f = g_liveVer.find(e.repo);
+            if (f != g_liveVer.end() && !f->second.assetSha256.empty()) haveFingerprint = true;
+            if (!haveFingerprint) {
+                for (size_t k = 0; k < g_ledger.size(); k++) {
+                    if (g_ledger[k].repo == e.repo) { haveFingerprint = true; break; }
+                }
+            }
+        }
+        if (!haveFingerprint) continue;
+        long long sz = fileSize(it.path);
+        if (sz <= 0) continue;
+        long mt = fileMTime(it.path);
+        std::string cached;
+        if (vhHashCacheLookup(g_hashCache, it.path, sz, mt, &cached)) {
+            it.sha = cached;
+            computeVerdict(it);
+            continue;
+        }
+        enqueueShaFor(i);
+    }
+}
+
+// 主线程分帧：每帧最多算一个文件，插件再大也不会卡住画面
+static void pollShaQueue()
+{
+    if (g_shaQueue.empty()) return;
+    int idx = g_shaQueue.front();
+    g_shaQueue.erase(g_shaQueue.begin());
+    if (idx < 0 || idx >= (int)g_inst.size()) return;
+    Item& it = g_inst[idx];
+    long long sz = fileSize(it.path);
+    if (sz <= 0) return;
+    long mt = fileMTime(it.path);
+    std::string hex;
+    if (!coreSha256File(it.path, &hex)) return;
+    std::string norm = vhNormSha(hex);
+    if (norm.empty()) return;
+    it.sha = norm;
+    std::string line = vhFormatHashLine(it.path, sz, mt, norm);
+    if (!line.empty()) {
+        mkdirP(std::string(ROOT) + "/switch/PluginManager/cache");
+        FILE* f = fopen(hashCachePath().c_str(), "ab");
+        if (f) {
+            if (fwrite(line.data(), 1, line.size(), f) != line.size()) { /* 缓存写失败无碍，下次重算 */ }
+            fclose(f);
+            VhHashEntry e;
+            e.path = it.path; e.size = sz; e.mtime = mt; e.sha = norm;
+            g_hashCache.push_back(e);
+        }
+    }
+    computeVerdict(it);
+    if (g_shaQueue.empty()) rebuildRecView();   // 一批算完再刷一次推荐视图
+}
+
+// 每次拿到线上最新版后，把它的指纹记进台账，供以后反查旧版本
+static void appendLedgerFromLive()
+{
+    std::string buf;
+    for (std::map<std::string, LiveVer>::const_iterator kv = g_liveVer.begin(); kv != g_liveVer.end(); ++kv) {
+        const LiveVer& lv = kv->second;
+        if (lv.tag.empty() || lv.assetSha256.empty()) continue;
+        long long sz = (long long)lv.assetSize;
+        if (!vhLedgerNeedsAppend(g_ledger, kv->first, lv.tag, sz, lv.assetSha256)) continue;
+        buf += vhFormatLedgerLine(kv->first, lv.tag, sz, lv.assetSha256);
+        VhLedgerEntry e;
+        e.repo = kv->first; e.tag = lv.tag; e.size = sz; e.sha = vhNormSha(lv.assetSha256);
+        g_ledger.push_back(e);
+    }
+    if (buf.empty()) return;
+    mkdirP(std::string(ROOT) + "/switch/PluginManager/cache");
+    FILE* f = fopen(ledgerPath().c_str(), "ab");
+    if (f) { (void)!fwrite(buf.data(), 1, buf.size(), f); fclose(f); }
+}
+
 static void recomputeVerdicts()
 {
     for (size_t i = 0; i < g_inst.size(); i++) {
@@ -1295,8 +1455,9 @@ static void saveVerCache()
                 g_appLive.sidecarName.c_str(), g_appLive.sidecarUrl.c_str(), g_appLive.sidecarSize);
     for (std::map<std::string, LiveVer>::iterator it = g_liveVer.begin(); it != g_liveVer.end(); ++it) {
         const LiveVer& lv = it->second;
-        fprintf(f, "%s\t%s\t%s\t%s\t%lld\t%s\t%s\t%llu\t%s\n", it->first.c_str(), lv.tag.c_str(), lv.date.c_str(),
-                lv.url.c_str(), lv.when, lv.assetName.c_str(), lv.assetUrl.c_str(), lv.assetSize, lv.etag.c_str());
+        fprintf(f, "%s\t%s\t%s\t%s\t%lld\t%s\t%s\t%llu\t%s\t%s\n", it->first.c_str(), lv.tag.c_str(), lv.date.c_str(),
+                lv.url.c_str(), lv.when, lv.assetName.c_str(), lv.assetUrl.c_str(), lv.assetSize, lv.etag.c_str(),
+                lv.assetSha256.c_str());
     }
     fclose(f);
     remove(path.c_str());
@@ -1491,7 +1652,7 @@ static void pollUpdates()
     g_updDoneFlag.store(false);
     g_updStop.store(false);
     g_updAppOk = false;
-    if (!stopped) mergeUpdResults();
+    if (!stopped) { mergeUpdResults(); appendLedgerFromLive(); enqueueShaMissing(); }
     else g_updRes.clear();
 }
 
@@ -2306,6 +2467,7 @@ static void pollJobCore()
             return;
         }
         scanCard();
+        enqueueShaMissing();   // 3.6.1：新装/修复后的文件补进指纹队列
         std::string msg = isFix ? std::string(L(S_FIX_DONE)) : std::string(L(S_INSTALL_OK));
         if (!g_job.installMsg.empty()) msg += " (" + g_job.installMsg + ")";
         toast(msg);
@@ -5787,7 +5949,9 @@ int main(int argc, char** argv)
     mcpSetRebootGate(rebootGateCb);
 
     loadVerCache();   // 上次在线检测到的最新版本（离线兜底），随后后台实时刷新
+    loadVerHashCache();  // 3.6.1：本地哈希缓存 + 历史版本指纹台账
     scanCard();
+    enqueueShaMissing(); // 队列为空则全部命中缓存，不产生 IO
     tidyEmptyDirs();         // 顺手清掉上次运行留下的空目录
     pruneStorage();          // 3.5：回收站 + 备份 超过 backup_cap_mb（默认 1 GB）自动清理最旧条目
     fwCheckupOnStartup();    // 3.5：固件号相对上次运行有变化 → 弹出适配体检报告
@@ -5803,6 +5967,7 @@ int main(int argc, char** argv)
 
         pollJob();
         pollUpdates();
+        pollShaQueue();
         tsDeviceSetLanguage(g_lang);      // 设备层文案与界面语言保持同步
         tsDevicePoll();         // 3.6 对时：后台查询结果合并到主线程快照
         {

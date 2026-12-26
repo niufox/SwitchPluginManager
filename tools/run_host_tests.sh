@@ -23,6 +23,10 @@ run "$OUT/core_test"
 run "$CXX" -std=c++17 -Wall -Wextra -Isource tools/compat_test.cpp source/compat.cpp source/strings.cpp -o "$OUT/compat_test"
 run "$OUT/compat_test"
 
+# 3.6.1 版本指纹：哈希缓存/台账解析、归一化、反查与去重（纯逻辑）
+run "$CXX" -std=c++17 -Wall -Wextra -Isource tools/verhash_test.cpp source/verhash.cpp -o "$OUT/verhash_test"
+run "$OUT/verhash_test"
+
 # 3.6 对时工具：HTTP Date / NTP 包 / era 回绕 / 偏差与阈值 / 状态分类（纯逻辑）
 run "$CXX" -std=c++17 -Wall -Wextra -Isource tools/timesync_test.cpp source/timesync.cpp -o "$OUT/timesync_test"
 run "$OUT/timesync_test"
