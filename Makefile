@@ -14,7 +14,7 @@ ROMFS       :=
 
 APP_TITLE   := Plugin Manager
 APP_AUTHOR  := niufox
-APP_VERSION := 3.5.2
+APP_VERSION := 3.6.0
 ICON        := icon.jpg
 
 ARCH    := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE

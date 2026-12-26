@@ -1532,6 +1532,10 @@ static void stopUpdThreadAndJoin()
 // ------------------------------------------------------------------ 检查更新（手动 X：同步刷新全部推荐插件 + 本体）
 static void checkUpdates()
 {
+    if (jobIsActive() || g_jobThreadRunning) {   // 与安装共用 net 全局状态，必须互斥
+        toast(std::string(L(S_BG_BUSY)) + (g_job.name.empty() ? std::string("-") : g_job.name));
+        return;
+    }
     stopUpdThreadAndJoin();
     if (!netInit()) { toast(L(S_NETFAIL)); return; }
     netResetRateLimit();
@@ -4219,8 +4223,29 @@ static void drawBootPage()
 }
 
 // 写入 payload：无条件备份旧 dst → 写 .tmp 校验 → 替换
+// bootwait 只在配置里完全没有时补一个；玩家自己设过就尊原值，不每次强改 15
+static bool setBootwaitKeepExisting(const char* val)
+{
+    std::string p = std::string(ROOT) + "/bootloader/hekate_ipl.ini";
+    if (fileExists(p)) {
+        std::string s = readFileSmall(p, 16384);
+        if (!s.empty() && s.find("bootwait=") != std::string::npos) return true;
+    }
+    return setBootwait(val);
+}
+
 static bool preparePayloadFile(std::string* err)
 {
+    // 引导文件已经可用：直接返回，不覆盖文件、不改 bootwait
+    // （玩家反馈：以前每次确认重启都会重写 atmosphere/reboot_payload.bin 并强写 bootwait=15）
+    {
+        std::string dst0 = std::string(ROOT) + "/atmosphere/reboot_payload.bin";
+        long long sz0 = fileSize(dst0);
+        if (sz0 > 0 && payloadSizeOk(sz0)) {
+            std::string kind0, verr0;
+            if (validatePayloadFileContent(dst0, sz0, &kind0, &verr0)) return true;
+        }
+    }
     PayloadPick pk = findHekatePayload();
     if (!pk.ok) {
         if (pk.sawInvalid && !pk.lastErr.empty()) *err = pk.lastErr;
@@ -4243,9 +4268,9 @@ static bool preparePayloadFile(std::string* err)
         }
     }
     // 3.6 P0-3：setBootwait 返回值必须检查；失败即中止（此时旧 payload 尚未替换）
-    if (!setBootwait("15")) {
+    if (!setBootwaitKeepExisting("15")) {
         remove(tmp.c_str());
-        *err = "set bootwait=15 failed (hekate_ipl.ini)";
+        *err = "set bootwait failed (hekate_ipl.ini)";
         return false;
     }
     if (fileExists(dst)) {
@@ -5611,7 +5636,11 @@ static void handleHot(const Hot& h)
         g_umsDialog = false;
         break;
     case HOT_UMS_YES:
-        if (g_umsDialog) { g_umsDialog = false; doRebootConfirmed(); }
+        if (g_umsDialog) {
+            g_umsDialog = false;
+            g_confirmSel = 0;          // 默认仍是「取消」
+            g_confirmReboot = true;    // 与 TAB_BOOT 一样必须二次确认
+        }
         break;
     case HOT_COMPAT_NO:
         g_compatConfirm = false;
@@ -5754,7 +5783,7 @@ int main(int argc, char** argv)
     tsDeviceSetLanguage(g_lang);
     tsDeviceInit();
     mcpSetRoot(ROOT);
-    mcpSetSystem("23.6.0", "Nintendo Switch (generic)");
+    mcpSetSystem(g_fw, "Nintendo Switch (generic)");
     mcpSetRebootGate(rebootGateCb);
 
     loadVerCache();   // 上次在线检测到的最新版本（离线兜底），随后后台实时刷新
@@ -5821,7 +5850,8 @@ int main(int argc, char** argv)
             if (dn & HidNpadButton_B) g_umsDialog = false;
             else if (dn & HidNpadButton_A) {
                 g_umsDialog = false;
-                doRebootConfirmed();
+                g_confirmSel = 0;        // 与触屏一致：必须再确认一次，默认取消
+                g_confirmReboot = true;
             }
         } else if (g_compatConfirm) {
             if (dn & HidNpadButton_Plus) { g_quit = true; break; }
