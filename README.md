@@ -127,7 +127,7 @@
 - 完整 28 条表、依据 URL、核对日期（2026-12-21）与数据差异备注见 [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md)。
 
 ### 7. 内置 MCP 服务器（局域网 SD 卡读写）
-侧栏新增第 5 个页签 **MCP**（关于挪到第 6 位），点一下 `A` 即可在 Switch 上启动一个轻量的 **Streamable HTTP MCP 服务器**（C++ / libnx socket，无第三方依赖），让 Claude Code、Codex、WorkBuddy 等支持 MCP 的 AI 客户端直接读写 SD 卡。
+侧栏第 4 个页签是 **MCP**（关于第 5、重启引导第 6），点一下 `A` 即可在 Switch 上启动一个轻量的 **Streamable HTTP MCP 服务器**（C++ / libnx socket，无第三方依赖），让 Claude Code、Codex、WorkBuddy 等支持 MCP 的 AI 客户端直接读写 SD 卡。
 
 - **端点**：`POST http://<Switch 局域网 IP>:8765/mcp`（JSON-RPC 2.0；`initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call`）；响应 `Content-Type: application/json`，`Accept` 只接受 `text/event-stream` 时返回单条 SSE 事件（`event: message\ndata: {...}`）；带 `Mcp-Session-Id` 响应头；`GET /mcp` 返回 405；`GET /` 是浏览器可访问的状态页（服务名、版本、工具列表、只读/重启开关状态）。
 - **MCP 页**：显示运行中/已停止、本机局域网 `IP:端口`、可直接贴进客户端的 URL（设置令牌时另给出 `?key=` 形式）、访问令牌、只读/读写模式、累计请求数、最近 5 条工具调用日志（时间 / OK·ERR / 工具名 / 耗时 ms / 结果摘要）。`A` 启动/停止，`X` 切换只读/读写，`Y` 切换语言，`B`/`+` 不变；退出应用（`+` 或 applet 关闭）时自动停止服务并回收线程。服务在后台线程 accept（可中断的 200ms select 轮询），不阻塞 60fps UI。
