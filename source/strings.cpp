@@ -715,9 +715,9 @@ const char* const SZ[S_COUNT][LNG_COUNT] = {
                          "Пустые папки в корне SD (первый уровень) и внутри switch/ (глубина ≤ 3) засоряют альбом и файловые менеджеры. Очистка вызывает rmdir только для пустых каталогов: непустые, симлинки, скрытые (.overlays/.packages) и структурные каталоги atmosphere/Nintendo/bootloader всегда пропускаются." },
     /* S_FIX_EMPTYDIR */ { "清理空文件夹（根目录 + switch，深度≤3）", "Clean empty folders (root + switch, depth ≤ 3)", "Очистить пустые папки (корень + switch, глубина ≤ 3)" },
     /* S_CE_TITLE */ { "清理空文件夹", "Clean empty folders", "Очистить пустые папки" },
-    /* S_CE_BODY */ { "只对空目录执行 rmdir：非空目录、隐藏目录（.overlays/.packages）与 atmosphere、Nintendo、bootloader 等结构目录都会被跳过。清单见上一页详情。",
-                      "Only empty dirs get rmdir: non-empty dirs, dot-folders (.overlays/.packages) and structural dirs (atmosphere, Nintendo, bootloader…) are skipped. The list is on the previous page.",
-                      "rmdir применяется только к пустым каталогам: непустые, скрытые (.overlays/.packages) и структурные (atmosphere, Nintendo, bootloader…) пропускаются. Список — на предыдущей странице." },
+    /* S_CE_BODY */ { "只对空目录执行 rmdir：非空目录、点开头的隐藏目录，以及 atmosphere、Nintendo、bootloader 等结构目录都会被跳过。完整清单见上一页。",
+                      "Only empty dirs get rmdir: non-empty dirs, dot-folders and structural dirs such as atmosphere, Nintendo and bootloader are always skipped. Full list on the previous page.",
+                      "rmdir применяется только к пустым каталогам: непустые, скрытые и структурные каталоги (atmosphere, Nintendo, bootloader) всегда пропускаются. Полный список — на предыдущей странице." },
 };
 
 

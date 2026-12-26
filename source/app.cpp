@@ -5151,7 +5151,7 @@ static void drawConfirm()
 
     drawT(x + 36, y + 28, L(ce ? S_CE_TITLE : S_RB_CONFIRM_TITLE), C_HEAD, true);
     if (ce) {
-        std::string cnt = std::to_string(g_emptyHits) + "  ·  ";
+        std::string cnt = "共 " + std::to_string(g_emptyHits) + " 个";
         drawT(x + 36, y + 76, cnt.c_str(), C_WARN);
         drawWrapped(x + 36, y + 118, pw - 72, L(S_CE_BODY), C_TEXT);
     } else {

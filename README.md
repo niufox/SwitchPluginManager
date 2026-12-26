@@ -9,7 +9,7 @@
 一个纯 libnx C++ 编写的 Nintendo Switch 自制插件管家：管理已安装插件/覆盖菜单/工具与系统模块，在线检查与安装推荐插件，重启引导到 hekate，提供 CFW 诊断、一键修复与 fix.txt 导出，还内置局域网 MCP 服务器让 AI 客户端直接读写 SD 卡。
 
 - 更新地址 / Releases：<https://github.com/niufox/SwitchPluginManager/releases>
-- 当前版本：**v3.7.2**（MIT License）
+- 当前版本：**v3.7.3**（MIT License）
 
 ![已安装](docs/screenshots/zh/01-installed.png)
 ![后台下载](docs/screenshots/zh/05-job-bar.png)
@@ -18,6 +18,7 @@
 ## v3.7.x 新特性
 
 - **进入即自检更新**：启动后先用 1 个请求单独检查本体 release（1～2 秒出结果），有新版直接弹出确认框（显示 当前 → 最新、包大小、发布日期与替换/回滚说明），`A` 立即更新、`B` 稍后（本次运行不再打扰）；确认后走 SHA-256 校验 + 失败回滚的更新事务。检查完再跑全量插件刷新，两个网络任务串行，不会互相抢 curl。
+- **字库补齐（3.7.3）**：扫描 `strings.cpp` / `app.cpp` / `compat.cpp` 用到的全部字符，补齐字表缺失的 48 个字形（及、深、藏、头、夹、律、堆 等），此前这些字在界面上会渲染成空白。
 - **空文件夹清理（3.7.2）**：诊断页新增「空文件夹」项，扫描 SD 卡根目录一级与 `switch/` 下（深度≤3）的空目录，详情页列出将被删除的路径，按 `A` 弹出二次确认后才动。安全边界：只用 `rmdir`（非空必失败）、跳过 dot 隐藏目录（`.overlays`/`.packages`）、跳过 `atmosphere`/`Nintendo`/`bootloader`/`contents`/`config` 等结构白名单、单次最多 200 条。
 - **移除对时页**：AMS 下 `time:u` 无 `SetCurrentTime` 权限，写系统时间不可能成功，整页删除；页签回到 6 个。
 - **界面 P0**：侧栏改几何矢量图标（无线上位图资源）、新增 13px 小字档（26px 字形 2×2 降采样，用于页头副标/计数/日期等次要标签）、空状态改为居中的「图标 + 标题 + 说明」版式。
