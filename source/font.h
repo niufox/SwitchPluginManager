@@ -35,3 +35,8 @@ int font_draw_bold(uint8_t* base, int stride, int sw, int sh,
 
 int font_draw_wrapped(uint8_t* base, int stride, int sw, int sh,
                       int x, int y, int maxw, const char* s, uint32_t color);
+
+// 半号字（13px）：26px 字形 2×2 平均降采样，用于副标题/标签等次要信息
+int font_width_half(const char* s);
+int font_draw_half(uint8_t* base, int stride, int sw, int sh,
+                   int x, int y, const char* s, uint32_t color);

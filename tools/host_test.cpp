@@ -56,6 +56,47 @@ int main()
     printf("wrapped end y: %d\n", endy);
     check(endy > 0, "wrapped text advances y");
 
+
+    // 半号字（13px）：2×2 降采样。宽度约为 26px 版一半，笔画不丢、不越界
+    {
+        const char* hs[] = { "已启用 · 本地 1.6.3.1", "Рекомендуемые", "sys-patch 1.6.3.0" };
+        for (auto s2 : hs) {
+            int w26 = font_width(s2), wh = font_width_half(s2);
+            printf("half w=%4d (full %4d)  %s\n", wh, w26, s2);
+            check(wh > 0, "font_width_half positive");
+            check(wh <= (w26 + 1) / 2 + 1 && wh >= (w26 + 1) / 2 - 1, "half width ~ half of full");
+        }
+
+        // 4px 边距画布：确认没有写到画布外（用哨兵像素）
+        const int HW = 300, HH = 40, HS = HW * 4;
+        static uint8_t hbuf[(HH + 8) * 300 * 4];
+        memset(hbuf, 0, sizeof(hbuf));
+        font_draw_half(hbuf, HS, HW, HH, 4, 4, "已启用 · 本地 1.6.3.1", 0xFFFFFFFFu);
+        int hlit = 0;
+        for (int y = 0; y < HH; y++)
+            for (int x = 0; x < HW; x++)
+                if (((uint32_t*)hbuf)[y * HW + x]) hlit++;
+        check(hlit > 120, "half glyph pixels rendered");
+        // 越界检查：第 0 行/列与最后一行/列都不该有像素
+        bool edge = false;
+        for (int x = 0; x < HW; x++) if (((uint32_t*)hbuf)[x] || ((uint32_t*)hbuf)[(HH - 1) * HW + x]) edge = true;
+        for (int y = 0; y < HH; y++) if (((uint32_t*)hbuf)[y * HW] || ((uint32_t*)hbuf)[y * HW + HW - 1]) edge = true;
+        check(!edge, "half text stays inside canvas");
+
+        // 行高：半号字多行推进约为 26px 版一半
+        memset(hbuf, 0, sizeof(hbuf));
+        font_draw_half(hbuf, HS, HW, HH, 4, 2, "第一行\n第二行", 0xFFFFFFFFu);
+        int rows[HH] = { 0 };
+        for (int y = 0; y < HH; y++)
+            for (int x = 0; x < HW; x++)
+                if (((uint32_t*)hbuf)[y * HW + x]) { rows[y] = 1; break; }
+        int firstRow = -1, lastRow = -1;
+        for (int y = 0; y < HH; y++) { if (rows[y] && firstRow < 0) firstRow = y; if (rows[y]) lastRow = y; }
+        int span = lastRow - firstRow;
+        printf("half two-line span: %d\n", span);
+        check(span > 12 && span < 30, "half line advance ~17px");
+    }
+
     printf("host_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

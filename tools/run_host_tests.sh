@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 本地一键跑全部宿主端测试（不依赖 devkitPro；不编译 NRO）。
-# 覆盖：net(ghjson) / core / compat / timesync / host(font) / unzip(事务) / mcp(含 reboot 门禁)
+# 覆盖：net(ghjson) / core / compat / verhash / host(font) / unzip(事务) / mcp(含 reboot 门禁)
 # 用法：bash tools/run_host_tests.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -26,10 +26,6 @@ run "$OUT/compat_test"
 # 3.6.1 版本指纹：哈希缓存/台账解析、归一化、反查与去重（纯逻辑）
 run "$CXX" -std=c++17 -Wall -Wextra -Isource tools/verhash_test.cpp source/verhash.cpp -o "$OUT/verhash_test"
 run "$OUT/verhash_test"
-
-# 3.6 对时工具：HTTP Date / NTP 包 / era 回绕 / 偏差与阈值 / 状态分类（纯逻辑）
-run "$CXX" -std=c++17 -Wall -Wextra -Isource tools/timesync_test.cpp source/timesync.cpp -o "$OUT/timesync_test"
-run "$OUT/timesync_test"
 
 run "$CXX" -std=c++17 -Wall -Wextra -Isource tools/host_test.cpp source/font.cpp source/font_data.cpp -o "$OUT/host_test"
 run "$OUT/host_test"

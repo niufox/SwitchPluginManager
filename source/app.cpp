@@ -30,8 +30,6 @@
 #include "bg.h"
 #include "core.h"
 #include "preset.h"
-#include "timesync.h"
-#include "timesync_device.h"
 #include "verhash.h"
 
 #ifdef __SWITCH__
@@ -76,9 +74,8 @@ enum {
     TAB_DIAG = 2,
     TAB_MCP  = 3,
     TAB_ABOUT = 4,
-    TAB_TIME = 5,
-    TAB_BOOT = 6,
-    TAB_COUNT = 7,
+    TAB_BOOT = 5,
+    TAB_COUNT = 6,
 };
 
 static const size_t IRAM_PAYLOAD_MAX_SIZE = 0x24000;     // Atmosphère reboot_payload 上限 147456
@@ -106,7 +103,6 @@ enum {
     HOT_WAITPOOL, HOT_WAIT_CLOSE, HOT_WAIT_DEL, HOT_WAIT_ROW,
     HOT_REC_FILTER, HOT_REC_SEARCH, HOT_REC_CLEAR,
     HOT_PRESET_ROW, HOT_PRESET_CLOSE, HOT_FWCHK_OK,
-    HOT_TS_QUERY, HOT_TS_CALIBRATE,
 };
 struct Hot { int x, y, w, h, act, arg; };
 static std::vector<Hot> g_hots;
@@ -297,6 +293,16 @@ static int drawT(int x, int y, const std::string& s, uint32_t color, bool bold =
     return drawT(x, y, s.c_str(), color, bold);
 }
 
+// 半号字（13px）包装：副标题/标签/页脚这类次要信息
+static int drawTH(int x, int y, const char* s, uint32_t color)
+{
+    if (!s) return x;
+    return font_draw_half(g_buf, g_stride, SCR_W, SCR_H, x, y, s, color);
+}
+static int drawTH(int x, int y, const std::string& s, uint32_t color) { return drawTH(x, y, s.c_str(), color); }
+static int textWH(const char* s) { return s ? font_width_half(s) : 0; }
+static int textWH(const std::string& s) { return font_width_half(s.c_str()); }
+
 static int textW(const char* s) { return s ? font_width(s) : 0; }
 static int textW(const std::string& s) { return font_width(s.c_str()); }
 
@@ -329,6 +335,30 @@ static int drawFit(int x, int y, int maxw, const std::string& s, uint32_t color,
     drawT(x, y, t, color, bold);
     return x + textW(t);
 }
+
+static std::string fitTextHalf(const std::string& s, int maxw)
+{
+    if (maxw <= 0) return std::string();
+    if (textWH(s) <= maxw) return s;
+    const int ell = textWH("…");
+    std::string out;
+    const char* p = s.c_str();
+    int w = 0;
+    while (*p) {
+        uint32_t cp = 0;
+        int n = font_utf8_next(p, &cp);
+        if (!n) break;
+        const GlyphInfo* g = font_find(cp);
+        int adv = g ? ((g->adv + 1) / 2) : (FONT_LINE_H / 4);
+        if (w + adv + ell > maxw) break;
+        out.append(p, n);
+        w += adv;
+        p += n;
+    }
+    out += "…";
+    return out;
+}
+
 
 static int drawWrapped(int x, int y, int maxw, const char* s, uint32_t color)
 {
@@ -423,6 +453,96 @@ static void drawBadge(int x, int y, int size, const char* label, uint32_t color)
     if (!label) label = "";
     int tw = textW(label);
     drawT(x + (size - tw) / 2, y + (size - FONT_ASCENT) / 2, label, C_HEAD, true);
+}
+
+// ---------------------------------------------------------------- 几何矢量图标（P0）
+// 侧栏用 22px 线性图标替代 "1"~"6" 文字占位；只用矩形/圆角/线段绘制，无位图资源。
+static void lineSeg(int x0, int y0, int x1, int y1, int t, uint32_t c)
+{
+    int dx = (x1 > x0) ? x1 - x0 : x0 - x1;
+    int dy = (y1 > y0) ? y1 - y0 : y0 - y1;
+    int sx = (x0 < x1) ? 1 : -1;
+    int sy = (y0 < y1) ? 1 : -1;
+    int err = dx - dy;
+    int half = t / 2;
+    for (int guard = 0; guard < 4096; guard++) {
+        fillRect(x0 - half, y0 - half, t, t, c);
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = err * 2;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 < dx)  { err += dx; y0 += sy; }
+    }
+}
+
+// 以 (cx,cy) 为中心、底边宽 w、高 h 的三角形
+static void triUp(int cx, int cy, int w, int h, uint32_t c)
+{
+    if (h <= 0) return;
+    for (int r = 0; r < h; r++) {
+        int ww = 1 + (w - 1) * r / (h > 1 ? h - 1 : 1);
+        fillRect(cx - ww / 2, cy - h / 2 + r, ww, 1, c);
+    }
+}
+static void triDown(int cx, int cy, int w, int h, uint32_t c)
+{
+    if (h <= 0) return;
+    for (int r = 0; r < h; r++) {
+        int ww = 1 + (w - 1) * (h - 1 - r) / (h > 1 ? h - 1 : 1);
+        fillRect(cx - ww / 2, cy - h / 2 + r, ww, 1, c);
+    }
+}
+static void diamond(int cx, int cy, int w, int h, uint32_t c)
+{
+    triUp(cx, cy - h / 4, w, h / 2, c);
+    triDown(cx, cy + h / 4, w, h / 2, c);
+}
+
+// icon: 0 已安装 / 1 推荐 / 2 诊断 / 3 MCP / 4 关于 / 5 重启引导
+static void drawTabIcon(int icon, int cx, int cy, uint32_t fg, uint32_t bg)
+{
+    switch (icon) {
+    case 0:   // 插件盒：盒体轮廓 + 顶部盖线 + 中央提带
+        roundRectOutline(cx - 11, cy - 8, 22, 17, 3, fg, 2);
+        fillRect(cx - 11, cy - 2, 22, 2, fg);
+        fillRect(cx - 2, cy - 10, 4, 8, fg);
+        break;
+    case 1:   // 推荐：菱形主星 + 右上小星芒
+        diamond(cx - 2, cy + 2, 19, 20, fg);
+        diamond(cx + 9, cy - 7, 8, 8, fg);
+        break;
+    case 2:   // 诊断：心跳折线
+        lineSeg(cx - 11, cy + 1, cx - 7, cy + 1, 2, fg);
+        lineSeg(cx - 7, cy + 1, cx - 3, cy - 7, 2, fg);
+        lineSeg(cx - 3, cy - 7, cx + 2, cy + 9, 2, fg);
+        lineSeg(cx + 2, cy + 9, cx + 5, cy - 2, 2, fg);
+        lineSeg(cx + 5, cy - 2, cx + 11, cy - 2, 2, fg);
+        break;
+    case 3:   // MCP：三节点联网（上两个 + 下一个）
+        roundRectOutline(cx - 10, cy - 9, 8, 8, 4, fg, 2);
+        roundRectOutline(cx + 2, cy - 9, 8, 8, 4, fg, 2);
+        roundRectOutline(cx - 4, cy + 3, 8, 8, 4, fg, 2);
+        lineSeg(cx - 6, cy - 1, cx + 6, cy - 1, 1, fg);
+        lineSeg(cx, cy - 1, cx, cy + 5, 1, fg);
+        break;
+    case 4:   // 关于：圆环 + i
+        roundRectOutline(cx - 11, cy - 11, 22, 22, 11, fg, 2);
+        fillRect(cx - 1, cy - 6, 3, 3, fg);
+        fillRect(cx - 1, cy - 1, 3, 8, fg);
+        break;
+    default:  // 重启引导：环形 + 顺时针缺口 + 箭头
+        roundRectOutline(cx - 11, cy - 11, 22, 22, 11, fg, 2);
+        roundRect(cx + 3, cy - 12, 9, 7, 3, bg);       // 右上开口
+        triDown(cx + 7, cy - 8, 8, 7, fg);             // 开口处朝下箭头（顺时针）
+        break;
+    }
+}
+
+static void drawIconBadge(int x, int y, int size, int icon, uint32_t fg, uint32_t bg)
+{
+    roundRect(x, y, size, size, size / 4, bg);
+    blendRect(x + 3, y + 2, size - 6, size / 3, C_RGB(255, 255, 255), 12);
+    roundRectOutline(x, y, size, size, size / 4, C_LINE, 1);
+    drawTabIcon(icon, x + size / 2, y + size / 2, fg, bg);
 }
 
 // 语义状态徽章：低饱和底 + 语义色描边/文字
@@ -798,8 +918,8 @@ static std::vector<Diag>        g_diag;
 static bool                     g_diagDone = false;
 
 static int  g_tab = TAB_INST;
-static int  g_sel[TAB_COUNT] = { 0, 0, 0, 0, 0, 0, 0 };
-static int  g_scroll[TAB_COUNT] = { 0, 0, 0, 0, 0, 0, 0 };
+static int  g_sel[TAB_COUNT] = { 0, 0, 0, 0, 0, 0 };
+static int  g_scroll[TAB_COUNT] = { 0, 0, 0, 0, 0, 0 };
 
 // 3.5：推荐页筛选 / 搜索；一键套餐弹框；固件变化体检弹框
 static int         g_recFilter = REC_FILTER_ALL;
@@ -3228,7 +3348,7 @@ static void drawHeader()
     drawT(24 + (56 - lw) / 2, 20 + (56 - FONT_ASCENT) / 2, "PM", C_HEAD, true);
 
     drawT(96, 14, L(S_APP), C_HEAD, true);
-    drawT(98, 54, L(S_SUB), C_DIM);
+    drawTH(99, 60, L(S_SUB), C_DIM);
     char b[96];
     snprintf(b, sizeof(b), "%s %s", L(S_FW), g_fw.c_str());
     int w1 = pillWidth(b);
@@ -3257,9 +3377,8 @@ static void drawHeader()
 
 static void drawSidebar()
 {
-    // 按侧栏显示顺序排列（= TAB_* 编号）：已安装 / 推荐 / 诊断 / MCP / 关于 / 对时 / 重启引导（固定最下面）
-    const int ids[TAB_COUNT] = { S_T_INST, S_T_REC, S_T_DIAG, S_T_MCP, S_T_ABOUT, S_T_TIME, S_T_BOOT };
-    const char* icons[TAB_COUNT] = { "1", "2", "3", "4", "5", "6", "7" };
+    // 按侧栏显示顺序排列（= TAB_* 编号）：已安装 / 推荐 / 诊断 / MCP / 关于 / 重启引导（固定最下面）
+    const int ids[TAB_COUNT] = { S_T_INST, S_T_REC, S_T_DIAG, S_T_MCP, S_T_ABOUT, S_T_BOOT };
     int y0 = HEAD_H + 10;
     int sideH = SCR_H - HEAD_H - FOOT_H;
     blendRect(0, HEAD_H, SIDE_W - 1, sideH, C_RGB(7, 10, 26), 150);
@@ -3273,7 +3392,7 @@ static void drawSidebar()
             roundRectOutline(16, y, SIDE_W - 32, 60, 14, C_LINE, 1);
             roundRect(22, y + 12, 4, 36, 2, C_ACCENT);
         }
-        drawBadge(40, y + 11, 38, icons[i], act ? C_ACCENT : C_PANEL2);
+        drawIconBadge(40, y + 11, 38, i, act ? C_HEAD : C_TEXT, act ? C_ACCENT : C_PANEL2);
         drawT(94, y + 13, L(ids[i]), act ? C_HEAD : C_TEXT, act);
 
         int n = -1;
@@ -3283,19 +3402,19 @@ static void drawSidebar()
         if (n >= 0) {
             char cb[16];
             snprintf(cb, sizeof(cb), "%d", n);
-            int bw = pillWidth(cb);
+            int bw = textWH(cb) + 22;
             int bx = SIDE_W - 40 - bw;
             if (94 + textW(L(ids[i])) + 10 <= bx) {
-                roundRectBlend(bx, y + 12, bw, 36, 18, act ? C_PANEL3 : C_PANEL, act ? 236 : 208);
-                drawT(bx + 12, y + 15, cb, act ? C_HEAD : C_DIM);
+                roundRectBlend(bx, y + 14, bw, 32, 16, act ? C_PANEL3 : C_PANEL, act ? 236 : 208);
+                drawTH(bx + 11, y + 23, cb, act ? C_HEAD : C_DIM);
             }
         }
         addHot(16, y, SIDE_W - 32, 60, HOT_TAB, i);
     }
 
     int by = SCR_H - FOOT_H - 96;
-    drawT(28, by, L(S_DBDATE), C_DIM);
-    drawT(28, by + 32, DB_DATE, C_TEXT);
+    drawTH(28, by, L(S_DBDATE), C_DIM);
+    drawT(28, by + 28, DB_DATE, C_TEXT);
 }
 
 // ------------------------------------------------------------------ MCP 页（3.2 内置局域网 MCP 服务）
@@ -3388,137 +3507,6 @@ static void drawMcpPage()
     addHot(bx2, by, bw, bh, HOT_MCP_RO, 0);
 }
 
-
-// ------------------------------------------------------------------ 对时 / 校准系统时间页（3.6）
-// 导航与刷新方式与 MCP/重启引导页一致：L/R 切页、A 查询（可自动校准）、X 手动校准、触屏热区。
-static int tsStatusLabelId(int status)
-{
-    switch (status) {
-    case TS_IDLE:          return S_TS_ST_IDLE;
-    case TS_QUERYING:      return S_TS_ST_QUERYING;
-    case TS_SYNCED:        return S_TS_ST_SYNCED;
-    case TS_CALIBRATED:    return S_TS_ST_CALIBRATED;
-    case TS_NETWORK_FAIL:  return S_TS_ST_NETFAIL;
-    case TS_BAD_TIME:      return S_TS_ST_BADTIME;
-    case TS_WRITE_FAIL:    return S_TS_ST_WRITEFAIL;
-    case TS_BUSY:          return S_TS_ST_BUSY;
-    default:               return S_TS_ST_IDLE;
-    }
-}
-
-static void drawTimeSyncPage()
-{
-    int x, y, w, h;
-    listArea(x, y, w, h);
-    roundRectBlend(x, y, w, h, 18, C_PANEL, 204);
-    roundRectOutline(x, y, w, h, 18, C_LINE, 1);
-    roundRect(x + 24, y + 1, w - 48, 4, 2, C_ACCENT);
-
-    TsSnapshot st;
-    tsDeviceGet(&st);
-    int cls = tsStatusClass(st.status);
-    uint32_t stCol = cls == 1 ? C_OK : (cls == 2 ? C_DANGER : C_WARN);
-    const int ix = x + 28, iw = w - 56;
-    int cy = y + 14;
-
-    drawT(ix, cy, L(S_TS_TITLE), C_HEAD, true);
-    {
-        const char* sl = L(tsStatusLabelId(st.status));
-        int pw = pillWidth(sl);
-        drawPill(x + w - 28 - pw, cy - 3, sl, stCol);
-    }
-    cy += 42;
-
-    // 卡 1：当前系统时间 / 网络标准时间 / 偏差 / 来源 / 状态
-    int c1 = cy, h1 = 194;
-    roundRectBlend(ix, c1, iw, h1, 16, C_PANEL2, 190);
-    roundRectOutline(ix, c1, iw, h1, 16, C_LINE, 1);
-    int lx = ix + 20, lw = iw - 40;
-    int row = c1 + 12;
-    const int rowH = 34;
-
-    // 当前系统时间：每帧从 libnx 读取一次（纯读，无 I/O），查询中显示上次采样
-    char nowBuf[64];
-    {
-        long long nowSec = (long long)time(nullptr);
-        std::string nowTxt = tsFormatUtc(nowSec);
-        snprintf(nowBuf, sizeof(nowBuf), "%s  %s", L(S_TS_LOCAL), nowTxt.c_str());
-        drawFit(lx, row, lw, nowBuf, tsTimeSane(nowSec) ? C_TEXT : C_WARN);
-        if (!tsTimeSane(nowSec)) {
-            row += 28;
-            drawFit(lx, row, lw, L(S_TS_LOCAL_INVALID), C_WARN);
-        }
-        row += rowH;
-    }
-    {
-        std::string netTxt = st.networkUnix > 0 ? tsFormatUtc(st.networkUnix) : std::string("--");
-        drawFit(lx, row, lw, std::string(L(S_TS_NETWORK)) + "  " + netTxt,
-                st.networkUnix > 0 ? C_HEAD : C_DIM);
-        row += rowH;
-    }
-    {
-        std::string off = st.networkUnix > 0 ? tsFormatOffset(st.offsetSec, st.networkFrac) : std::string("--");
-        drawFit(lx, row, lw, std::string(L(S_TS_OFFSET)) + "  " + off,
-                st.networkUnix > 0 ? (st.offsetSec > TS_CALIBRATE_THRESHOLD ||
-                                     st.offsetSec < -TS_CALIBRATE_THRESHOLD ? C_WARN : C_ACCENT) : C_DIM);
-        row += rowH;
-    }
-    {
-        const char* src = st.sourceKind == 1 ? L(S_TS_SRC_NTP) :
-                         (st.sourceKind == 2 ? L(S_TS_SRC_HTTPS) : "-");
-        std::string sl = std::string(L(S_TS_SOURCE)) + "  " + src;
-        if (!st.sourceName.empty()) sl += "  ·  " + st.sourceName;
-        drawFit(lx, row, lw, sl, C_TEXT);
-        row += rowH;
-    }
-    drawFit(lx, row, lw, std::string(L(S_TS_STATUS)) + "  " + L(tsStatusLabelId(st.status)), stCol, true);
-    row += rowH;
-    if (!st.message.empty() && row + 26 <= c1 + h1 - 6)
-        drawFit(lx, row, lw, st.message, stCol);
-
-    // 卡 2：结果 / 错误原因（人话）
-    int c2 = c1 + h1 + 10;
-    int by = y + h - 76;                 // 底部按钮位置（与 MCP 页一致）
-    int h2 = by - 10 - c2;
-    if (h2 < 90) h2 = 90;
-    roundRectBlend(ix, c2, iw, h2, 16, C_PANEL2, 190);
-    roundRectOutline(ix, c2, iw, h2, 16, st.errorId ? C_WARN : C_LINE, 1);
-    {
-        std::string body;
-        if (st.errorId) body = L(st.errorId);
-        else if (!st.message.empty()) body = st.message;
-        else body = L(S_TS_NOTE);
-        cy = drawWrapped(ix + 20, c2 + 14, iw - 40, body, st.errorId ? C_WARN : C_TEXT);
-        if (!st.errorId && st.status != TS_QUERYING && cy + 30 < c2 + h2 - 10)
-            drawWrapped(ix + 20, cy + 12, iw - 40, L(S_TS_NOTE), C_DIM);
-        // 自动校准标记（A 查询时允许超阈值写入）
-        if (st.status == TS_QUERYING || st.autoCalibrate) {
-            std::string tag = std::string(L(S_TS_AUTO)) + ": " +
-                              (tsDeviceBusy() ? L(S_TS_ST_QUERYING) : L(S_TS_ST_IDLE));
-            if (c2 + h2 - 30 > cy + 12) drawFit(ix + 20, c2 + h2 - 30, iw - 40, tag, C_DIM);
-        }
-    }
-
-    // 卡 3：操作按钮（触屏热区 + 键位 A / X，与 MCP 页一致的导航与刷新方式）
-    int bh = 54, bw = 360, gap = 24;
-    int bx1 = ix, bx2 = ix + bw + gap;
-    const char* aT = tsDeviceBusy() ? L(S_TS_ST_QUERYING) : L(S_TS_QUERY);
-    roundRect(bx1, by, bw, bh, 16, tsDeviceBusy() ? C_PANEL2 : C_ACCENT);
-    roundRectOutline(bx1, by, bw, bh, 16, tsDeviceBusy() ? C_LINE : C_ACCENT, 1);
-    int ka = textW("A") + 18;
-    roundRect(bx1 + 12, by + 9, ka, 36, 10, tsDeviceBusy() ? C_PANEL3 : C_ACCENT_D);
-    drawT(bx1 + 12 + 9, by + 13, "A", C_HEAD, true);
-    drawFit(bx1 + 12 + ka + 12, by + 13, bw - ka - 36, aT, C_HEAD, true);
-    addHot(bx1, by, bw, bh, HOT_TS_QUERY, 0);
-
-    roundRect(bx2, by, bw, bh, 16, C_PANEL2);
-    roundRectOutline(bx2, by, bw, bh, 16, C_LINE, 1);
-    int kx = textW("X") + 18;
-    roundRect(bx2 + 12, by + 9, kx, 36, 10, C_PANEL3);
-    drawT(bx2 + 12 + 9, by + 13, "X", C_ACCENT, true);
-    drawFit(bx2 + 12 + kx + 12, by + 13, bw - kx - 36, L(S_TS_CALIBRATE), C_TEXT, true);
-    addHot(bx2, by, bw, bh, HOT_TS_CALIBRATE, 0);
-}
 
 static void drawPanelBg(int x, int y, int w, int h, uint32_t accent);
 
@@ -3864,7 +3852,6 @@ static void drawFooter()
     else if (g_tab == TAB_DIAG) leftHint = L(S_HINT_DIAG);
     else if (g_tab == TAB_MCP) leftHint = L(S_MCP_HINT);
     else if (g_tab == TAB_ABOUT) leftHint = L(S_HINT_ABOUT);
-    else if (g_tab == TAB_TIME) leftHint = L(S_TS_HINT);
     else if (g_tab == TAB_REC) leftHint = L(S_HINT_REC);
     else if (g_tab == TAB_INST) leftHint = L(S_HINT_INST);
     drawT(28, y + 14, leftHint, C_DIM);
@@ -3977,13 +3964,29 @@ static void drawRowBg(int x, int y, int w, bool sel)
     }
 }
 
+// 空状态：居中版式 —— 大图标 + 主标题 + 13px 说明，纵向按视区居中
 static void drawEmptyState(int x, int y, int w, int h)
 {
-    (void)h;
-    std::string t = std::string(L(S_EMPTY)) + "  ·  " + L(S_EMPTY_HINT);
-    int tw = textW(t);
-    if (tw > w - 60) t = fitText(t, w - 60);
-    drawT(x + 24, y + 40, t, C_DIM);
+    int cx = x + w / 2;
+    int cy = y + h / 2 - 24;
+
+    // 图标底板（96×96 圆角），内画"空列表"符号
+    int s = 96;
+    roundRect(cx - s / 2, cy - 96, s, s, 26, C_PANEL);
+    roundRectOutline(cx - s / 2, cy - 96, s, s, 26, C_LINE, 1);
+    roundRectOutline(cx - 24, cy - 74, 48, 40, 9, C_DIM, 3);
+    fillRect(cx - 13, cy - 62, 26, 3, C_DIM);
+    fillRect(cx - 13, cy - 53, 16, 3, C_DIM);
+
+    // 主标题（26px，加粗，水平居中）
+    std::string title = L(S_EMPTY);
+    drawT(cx - textW(title) / 2, cy + 12, title, C_TEXT, true);
+
+    // 说明（13px，单行截断，水平居中）
+    std::string hint = L(S_EMPTY_HINT);
+    int mw = w - 160;
+    if (mw > 0) hint = fitTextHalf(hint, mw);
+    drawTH(cx - textWH(hint) / 2, cy + 56, hint, C_TEXT);
 }
 
 // ------------------------------------------------------------------ 页：已安装
@@ -5293,7 +5296,6 @@ static void renderFrame()
     else if (g_tab == TAB_DIAG) drawDiag();
     else if (g_tab == TAB_MCP) drawMcpPage();
     else if (g_tab == TAB_ABOUT) drawAbout();
-    else if (g_tab == TAB_TIME) drawTimeSyncPage();
     else if (g_tab == TAB_BOOT) drawBootPage();
 
     if (g_detailKind) drawDetail();
@@ -5648,8 +5650,6 @@ static void activate()
         openDiagDetail(g_sel[TAB_DIAG]);
     } else if (g_tab == TAB_MCP) {
         handleHot(Hot{0, 0, 0, 0, HOT_MCP_TOGGLE, 0});
-    } else if (g_tab == TAB_TIME) {
-        tsDeviceStartQuery(false);
     } else if (g_tab == TAB_ABOUT) {
         startSelfUpdate();
     }
@@ -5845,8 +5845,6 @@ static void handleHot(const Hot& h)
     case HOT_PRESET_ROW: presetApply(h.arg); break;
     case HOT_PRESET_CLOSE: g_presetDialog = false; break;
     case HOT_FWCHK_OK: g_fwDialog = false; break;
-    case HOT_TS_QUERY: tsDeviceStartQuery(false); break;
-    case HOT_TS_CALIBRATE: tsDeviceStartQuery(true); break;
     default: break;
     }
 }
@@ -5942,8 +5940,6 @@ int main(int argc, char** argv)
 
     netSetRoot(ROOT);
     netReloadConfig();
-    tsDeviceSetLanguage(g_lang);
-    tsDeviceInit();
     mcpSetRoot(ROOT);
     mcpSetSystem(g_fw, "Nintendo Switch (generic)");
     mcpSetRebootGate(rebootGateCb);
@@ -5968,8 +5964,6 @@ int main(int argc, char** argv)
         pollJob();
         pollUpdates();
         pollShaQueue();
-        tsDeviceSetLanguage(g_lang);      // 设备层文案与界面语言保持同步
-        tsDevicePoll();         // 3.6 对时：后台查询结果合并到主线程快照
         {
             static int tidyTick = 0;
             if ((tidyTick++ % 600) == 0) tidyEmptyDirs();   // 单次仅 4 次 rmdir，空的才成功
@@ -6118,8 +6112,7 @@ int main(int argc, char** argv)
 
             if (dn & HidNpadButton_A) activate();
             if (dn & HidNpadButton_X) {
-                if (g_tab == TAB_TIME) tsDeviceStartQuery(true);
-                else if (g_tab == TAB_BOOT) preparePayloadOnly();
+                if (g_tab == TAB_BOOT) preparePayloadOnly();
                 else if (g_tab == TAB_DIAG) { g_diagDone = false; runDiag(); toast(L(S_DONE)); }
                 else if (g_tab == TAB_MCP) handleHot(Hot{0, 0, 0, 0, HOT_MCP_RO, 0});
                 else if (g_tab == TAB_INST || g_tab == TAB_REC || g_tab == TAB_ABOUT) checkUpdates();
@@ -6155,7 +6148,6 @@ int main(int argc, char** argv)
     mcpStop();            // 退出应用时停止 MCP 服务并回收线程
     stopUpdThreadAndJoin();
     cancelJobAndJoin();   // 退出前安全取消后台下载并回收线程，避免退出卡死
-    tsDeviceExit();       // 3.6 对时：先回收查询线程，再拆网络栈
     netExit();
     tidyEmptyDirs();         // 退出前再清一次，别在卡上留空目录
     framebufferClose(&g_fb);

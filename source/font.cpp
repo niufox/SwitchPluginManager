@@ -168,3 +168,52 @@ int font_draw_wrapped(uint8_t* base, int stride, int sw, int sh,
     if (li > 0) draw_impl(base, stride, sw, sh, x, cur_y, line, color, false);
     return cur_y + FONT_LINE_H;
 }
+// ---------------------------------------------------------------- 半号字（13px）
+// 26px 字形做 2×2 平均降采样：整数比，笔画不断线、边缘不发糊。
+// 用于行副标题、pill、页脚提示这类次要信息，与 26px 主字形成清晰层级。
+static inline uint32_t glyph_alpha_at(const GlyphInfo* g, int col, int row)
+{
+    if (col < 0 || row < 0 || col >= (int)g->w || row >= (int)g->h) return 0;
+    int rowbytes = (g->w + 1) / 2;
+    uint8_t b = g_glyph_bits[g->off + (size_t)row * (size_t)rowbytes + (size_t)(col >> 1)];
+    uint32_t a = (col & 1) ? (b & 0x0F) : (uint32_t)(b >> 4);
+    return a * 17;
+}
+
+int font_width_half(const char* s)
+{
+    return (font_width(s) + 1) / 2;
+}
+
+int font_draw_half(uint8_t* base, int stride, int sw, int sh,
+                   int x, int y, const char* s, uint32_t color)
+{
+    int penx = x, peny = y;
+    while (*s) {
+        uint32_t cp = 0;
+        int n = font_utf8_next(s, &cp);
+        if (!n) break;
+        s += n;
+        if (cp == '\n') { penx = x; peny += FONT_LINE_H / 2; continue; }
+        const GlyphInfo* g = font_find(cp);
+        if (!g) { penx += FONT_LINE_H / 4; continue; }
+        if (g->w > 0 && g->h > 0) {
+            int gx = penx + g->ox / 2;
+            int gy = peny + g->oy / 2;
+            int hw = (g->w + 1) / 2, hh = (g->h + 1) / 2;
+            for (int hy = 0; hy < hh; hy++) {
+                for (int hx = 0; hx < hw; hx++) {
+                    uint32_t sum = glyph_alpha_at(g, hx * 2, hy * 2)
+                                 + glyph_alpha_at(g, hx * 2 + 1, hy * 2)
+                                 + glyph_alpha_at(g, hx * 2, hy * 2 + 1)
+                                 + glyph_alpha_at(g, hx * 2 + 1, hy * 2 + 1);
+                    uint32_t a = sum / 4;
+                    if (!a) continue;
+                    blend_px(base, stride, sw, sh, gx + hx, gy + hy, color, a);
+                }
+            }
+        }
+        penx += (g->adv + 1) / 2;
+    }
+    return x + font_width_half(s);
+}
